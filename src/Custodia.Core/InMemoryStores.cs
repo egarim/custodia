@@ -32,9 +32,12 @@ public sealed class InMemoryAuditSink : IAuditSink
 }
 
 /// <summary>
-/// Grants are redeemed exactly once, atomically. The concurrency test (C06) is the reason this is a
-/// dictionary plus a lock rather than a read-then-write: the window between checking and consuming is
-/// where double-redemption lives.
+/// Grants are redeemed exactly once, atomically, and only by a matching redemption (F4).
+///
+/// The first version consumed before validating, so a wrong-audience call burned the grant, an audit
+/// outage burned it and then threw, and a cancelled call still consumed it. Validation now happens
+/// first; the consume is still a single lock section, because the window between checking and consuming
+/// is where double-redemption lives.
 /// </summary>
 public sealed class InMemoryGrantStore : IGrantStore
 {
@@ -61,8 +64,10 @@ public sealed class InMemoryGrantStore : IGrantStore
         CancellationToken cancellationToken)
     {
         if (lifetime <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(lifetime), "a grant must expire");
+        if (lifetime > TimeSpan.FromHours(8)) throw new ArgumentOutOfRangeException(nameof(lifetime), "a grant may not outlive eight hours");
         if (string.IsNullOrWhiteSpace(audience)) throw new ArgumentException("audience is required", nameof(audience));
         if (string.IsNullOrWhiteSpace(nonce)) throw new ArgumentException("nonce is required", nameof(nonce));
+        cancellationToken.ThrowIfCancellationRequested();
 
         var grant = new Grant(
             new GrantId(Guid.NewGuid()), principal, credential, resource, operation,
@@ -78,28 +83,52 @@ public sealed class InMemoryGrantStore : IGrantStore
 
     public async Task<Grant?> RedeemAsync(GrantId id, PrincipalId principal, string audience, CancellationToken cancellationToken)
     {
-        Entry? entry;
-        lock (_grants)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        Grant? known;
+        lock (_grants) known = _grants.TryGetValue(id.Value, out var entry) ? entry.Grant : null;
+
+        if (known is null)
         {
-            if (!_grants.TryGetValue(id.Value, out entry) || entry.Redeemed) return null;
-            // Consume before any await: the lock is the atomicity, and awaiting inside it would make
-            // the exclusion imaginary.
-            _grants[id.Value] = entry with { Redeemed = true };
+            // An unknown id is worth recording: a run of them is a probe, and the first version audited
+            // nothing at all for them (F4).
+            await _audit.AppendAsync(new AuditEvent(
+                Guid.NewGuid(), _clock.UtcNow, "grant.redeem", principal, null, null, "denied", "unknown grant"),
+                cancellationToken).ConfigureAwait(false);
+            return null;
         }
 
-        var grant = entry.Grant;
-        var ok = grant.Principal == principal
-                 && string.Equals(grant.Audience, audience, StringComparison.Ordinal)
-                 && grant.ExpiresAt > _clock.UtcNow;
+        // Validate before consuming: a wrong audience or a late redemption must not destroy the grant.
+        var valid = known.Principal == principal
+                    && string.Equals(known.Audience, audience, StringComparison.Ordinal)
+                    && known.ExpiresAt > _clock.UtcNow;
+
+        if (!valid)
+        {
+            await _audit.AppendAsync(new AuditEvent(
+                Guid.NewGuid(), _clock.UtcNow, "grant.redeem", principal, known.Credential, known.Resource,
+                "denied", "wrong principal, audience or expired"),
+                cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+
+        var consumed = false;
+        lock (_grants)
+        {
+            // Re-read under the lock: another caller may have won between validation and here.
+            if (_grants.TryGetValue(id.Value, out var entry) && !entry.Redeemed)
+            {
+                _grants[id.Value] = entry with { Redeemed = true };
+                consumed = true;
+            }
+        }
 
         await _audit.AppendAsync(new AuditEvent(
-            Guid.NewGuid(), _clock.UtcNow, "grant.redeem", principal, grant.Credential, grant.Resource,
-            ok ? "ok" : "denied",
-            ok ? "redeemed" : "wrong principal, audience or expired"),
+            Guid.NewGuid(), _clock.UtcNow, "grant.redeem", known.Principal, known.Credential, known.Resource,
+            consumed ? "ok" : "denied", consumed ? "redeemed" : "already redeemed"),
             cancellationToken).ConfigureAwait(false);
 
-        if (!ok) return null;
-        return grant;
+        return consumed ? known : null;
     }
 
     public async Task RevokeAsync(GrantId id, CancellationToken cancellationToken)

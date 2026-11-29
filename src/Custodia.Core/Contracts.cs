@@ -10,10 +10,38 @@ public readonly record struct CredentialRef(string Value);
 
 public readonly record struct GrantId(Guid Value);
 
-/// <summary>A canonical resource: scheme, host, path and method, already normalised.</summary>
+/// <summary>
+/// A canonical resource: scheme, host, path and method.
+///
+/// Construct it with <see cref="Parse"/> when it comes from a URL. The record constructor stays public
+/// because the policy is called with one, but building one by hand is how `//evil.test` got past the
+/// first review (F1): `new Uri("https://api.example.test", "//evil.test/v1")` resolves to a different
+/// host entirely. <see cref="Parse"/> is the canonicaliser, and the policy re-checks its output anyway --
+/// a policy that trusts its input is not a policy.
+/// </summary>
 public sealed record ResourceScope(string Scheme, string Host, string Path, string Method)
 {
     public override string ToString() => $"{Scheme}://{Host}{Path} [{Method}]";
+
+    /// <summary>Parses an absolute HTTPS URL into a canonical scope. Rejects query, fragment and userinfo.</summary>
+    public static ResourceScope Parse(string absoluteUrl, string method)
+    {
+        if (string.IsNullOrWhiteSpace(absoluteUrl))
+            throw new ArgumentException("a resource scope requires a URL", nameof(absoluteUrl));
+        if (!Uri.TryCreate(absoluteUrl, UriKind.Absolute, out var uri))
+            throw new ArgumentException("a resource scope requires an absolute URL", nameof(absoluteUrl));
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"scheme '{uri.Scheme}' is not permitted", nameof(absoluteUrl));
+        if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+            throw new ArgumentException("a resource scope must not carry a query or fragment", nameof(absoluteUrl));
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            throw new ArgumentException("a resource scope must not carry userinfo", nameof(absoluteUrl));
+
+        // Uri.AbsolutePath is already normalised: it cannot start with "//", cannot contain "..", and
+        // percent-escapes are decoded. The policy checks the shape again rather than trusting whatever a
+        // caller passed to the record constructor.
+        return new ResourceScope("https", uri.Host.ToLowerInvariant(), uri.AbsolutePath, method.ToUpperInvariant());
+    }
 }
 
 public enum Operation { Read, Write, Execute, Approve }
@@ -69,9 +97,9 @@ public interface IClock
 }
 
 /// <summary>
-/// Stores credentials and hands out opaque references. <see cref="ResolveSecret"/> is for the trusted
-/// executor only and must never surface through an agent-facing API -- that is the whole point of the
-/// reference indirection.
+/// Stores credentials and hands out opaque references. <see cref="ResolveSecretAsync"/> is for the
+/// trusted executor only, takes the principal so the provider can refuse a caller that does not own the
+/// reference, and must never surface through an agent-facing API.
 /// </summary>
 public interface ICredentialProvider
 {
@@ -79,9 +107,12 @@ public interface ICredentialProvider
 
     Task<IReadOnlyList<CredentialMetadata>> ListAsync(PrincipalId owner, CancellationToken cancellationToken);
 
-    Task<string?> ResolveSecretAsync(CredentialRef reference, CancellationToken cancellationToken);
+    Task<string?> ResolveSecretAsync(CredentialRef reference, PrincipalId principal, CancellationToken cancellationToken);
 
-    Task RevokeAsync(CredentialRef reference, CancellationToken cancellationToken);
+    Task RevokeAsync(CredentialRef reference, PrincipalId principal, CancellationToken cancellationToken);
+
+    /// <summary>The principal that enrolled a reference, or null. Used by the policy to bind them.</summary>
+    PrincipalId? OwnerOf(CredentialRef reference);
 }
 
 /// <summary>What an agent may see about a credential: a reference and a display name, never a secret.</summary>
@@ -104,7 +135,10 @@ public interface IGrantStore
         TimeSpan lifetime,
         CancellationToken cancellationToken);
 
-    /// <summary>Redeems a grant exactly once. Returns null when it is unknown, expired, revoked or already used.</summary>
+    /// <summary>
+    /// Redeems a grant exactly once. Returns null when it is unknown, expired, revoked, already used, or
+    /// when the principal or audience do not match -- and only a matching redemption consumes it (F4).
+    /// </summary>
     Task<Grant?> RedeemAsync(GrantId id, PrincipalId principal, string audience, CancellationToken cancellationToken);
 
     Task RevokeAsync(GrantId id, CancellationToken cancellationToken);

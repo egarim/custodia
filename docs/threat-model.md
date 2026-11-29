@@ -29,13 +29,13 @@ value rather than reading one out of a payload: there is no code path where a ca
 
 | # | threat | control | state |
 | --- | --- | --- | --- |
-| T1 | an agent reads a secret | no secret in any DTO; references opaque; `getSecret` does not exist | **implemented** (C01, C15) |
-| T2 | an agent enumerates another principal's credentials | listing scoped by owner inside the provider rather than filtered afterwards | **implemented** (C02) |
+| T1 | an agent reads a secret | no secret in any DTO; references opaque; `getSecret` does not exist. **There is no agent API yet**, so this is a property of the contracts, not of a running service | **partly** (C01, C15) |
+| T2 | an agent enumerates another principal's credentials | listing filtered to the owner inside the provider; the filter is a LINQ `Where`, not a storage-level partition, and its timing still reveals the vault's total size (F6) | **partly** (C02) |
 | T3 | a forged identity | principal supplied by the transport; policy denies an empty principal | **implemented** (C03) |
-| T4 | a credential used somewhere it was not granted for | resource is canonical and allowlisted; scheme, host, method and path are policy | **implemented** (C04) |
+| T4 | a credential used somewhere it was not granted for | `ResourceScope.Parse` canonicalises, the policy re-checks scheme/host/method/path shape and binds the credential to its owner | **partly** (C04, F1, F2) — no executor exists to enforce it yet |
 | T5 | replay of an approval or grant | single-use redemption, audience binding, nonce | **partly** — redemption is atomic and single-use (C06); approval replay is not implemented |
 | T6 | an expired or revoked grant keeps working | expiry and revocation checked on redemption | **implemented** (C05, C05b) |
-| T7 | double redemption under concurrency | consume-before-await under a lock | **implemented** (C06) |
+| T7 | double redemption under concurrency | validate first, then consume inside one lock section | **implemented** (C06; the first version of that test could not fail — see F3) |
 | T8 | an agent escapes the fixed request template | the executor does not exist yet; the template is not implemented | **not implemented** — and terminal/browser adapters stay disabled until it is |
 | T9 | secrets leak through logs, errors, traces or crash dumps | canary test over audit and serialized receipts today | **partly** (C15); error paths and crash artifacts not yet exercised |
 | T10 | provider outage silently allows | the broker must fail closed when the vault is unreachable | **not implemented** (C10) |
