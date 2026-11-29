@@ -75,9 +75,18 @@ public sealed class InMemoryGrantStore : IGrantStore
 
         lock (_grants) _grants[grant.Id.Value] = new Entry(grant, false);
 
-        await _audit.AppendAsync(new AuditEvent(
-            Guid.NewGuid(), _clock.UtcNow, "grant.issue", principal, credential, resource, "ok", $"audience={audience}"),
-            cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _audit.AppendAsync(new AuditEvent(
+                Guid.NewGuid(), _clock.UtcNow, "grant.issue", principal, credential, resource, "ok", $"audience={audience}"),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // R1: no audit record means no grant. Leaving one behind is a live authority nothing recorded.
+            lock (_grants) _grants.Remove(grant.Id.Value);
+            throw;
+        }
         return grant;
     }
 
@@ -123,10 +132,24 @@ public sealed class InMemoryGrantStore : IGrantStore
             }
         }
 
-        await _audit.AppendAsync(new AuditEvent(
-            Guid.NewGuid(), _clock.UtcNow, "grant.redeem", known.Principal, known.Credential, known.Resource,
-            consumed ? "ok" : "denied", consumed ? "redeemed" : "already redeemed"),
-            cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _audit.AppendAsync(new AuditEvent(
+                Guid.NewGuid(), _clock.UtcNow, "grant.redeem", known.Principal, known.Credential, known.Resource,
+                consumed ? "ok" : "denied", consumed ? "redeemed" : "already redeemed"),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch when (consumed)
+        {
+            // R1: the audit is the record of the redemption. If it cannot be written, the redemption
+            // did not happen -- restore the grant so the caller is not left having spent it on an
+            // operation that was never recorded, and rethrow so the caller fails closed.
+            lock (_grants)
+            {
+                if (_grants.TryGetValue(id.Value, out var entry)) _grants[id.Value] = entry with { Redeemed = false };
+            }
+            throw;
+        }
 
         return consumed ? known : null;
     }

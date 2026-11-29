@@ -19,11 +19,11 @@ happened.
 | capability | state |
 | --- | --- |
 | Domain contracts (`PrincipalId`, `CredentialRef`, `ResourceScope`, `Grant`, `ExecutionReceipt`, `AuditEvent`) | **implemented** |
-| Deny-by-default policy: HTTPS only, allowlisted hosts, known methods, canonical paths | **implemented** |
+| Deny-by-default policy: HTTPS only (default port), allowlisted hosts, known methods, canonical paths, credential bound to its owner | **implemented** |
 | Fake vault with canary secrets; references opaque, listing scoped to the enrolling principal | **implemented** |
 | Single-use grants: atomic redemption, audience binding, expiry, revocation | **implemented** |
 | Audit sink (in-memory) with a fail-closed mode | **implemented** |
-| Contract tests C01–C06, C15 | **implemented** — 8 tests |
+| Contract tests C01–C06, C15, F1/F2/F5/F7, R1/R2 | **implemented** — 14 tests |
 
 ## Proposed, not implemented
 

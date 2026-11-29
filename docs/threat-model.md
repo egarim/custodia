@@ -35,7 +35,7 @@ value rather than reading one out of a payload: there is no code path where a ca
 | T4 | a credential used somewhere it was not granted for | `ResourceScope.Parse` canonicalises, the policy re-checks scheme/host/method/path shape and binds the credential to its owner | **partly** (C04, F1, F2) — no executor exists to enforce it yet |
 | T5 | replay of an approval or grant | single-use redemption, audience binding, nonce | **partly** — redemption is atomic and single-use (C06); approval replay is not implemented |
 | T6 | an expired or revoked grant keeps working | expiry and revocation checked on redemption | **implemented** (C05, C05b) |
-| T7 | double redemption under concurrency | validate first, then consume inside one lock section | **implemented** (C06; the first version of that test could not fail — see F3) |
+| T7 | double redemption under concurrency | validate first, then consume inside one lock; an audit outage restores the grant rather than spending it | **implemented and mutation-tested** (C06 fails 10/10 with the guard removed; R1 covers the outage) |
 | T8 | an agent escapes the fixed request template | the executor does not exist yet; the template is not implemented | **not implemented** — and terminal/browser adapters stay disabled until it is |
 | T9 | secrets leak through logs, errors, traces or crash dumps | canary test over audit and serialized receipts today | **partly** (C15); error paths and crash artifacts not yet exercised |
 | T10 | provider outage silently allows | the broker must fail closed when the vault is unreachable | **not implemented** (C10) |

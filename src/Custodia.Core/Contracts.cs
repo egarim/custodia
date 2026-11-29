@@ -34,6 +34,10 @@ public sealed record ResourceScope(string Scheme, string Host, string Path, stri
             throw new ArgumentException($"scheme '{uri.Scheme}' is not permitted", nameof(absoluteUrl));
         if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
             throw new ArgumentException("a resource scope must not carry a query or fragment", nameof(absoluteUrl));
+        // R2: a non-default port is a different destination. Dropping it made https://host:8443 look
+        // like https://host, and the policy has no port dimension to check.
+        if (!uri.IsDefaultPort)
+            throw new ArgumentException("a resource scope must use the default https port", nameof(absoluteUrl));
         if (!string.IsNullOrEmpty(uri.UserInfo))
             throw new ArgumentException("a resource scope must not carry userinfo", nameof(absoluteUrl));
 

@@ -203,4 +203,54 @@ public sealed class ContractTests
         Assert.DoesNotContain(secret, auditJson);
         Assert.Equal(new[] { secret }, vault.AllSecrets().ToArray());
     }
+
+    /// <summary>An audit sink that can be switched to fail, for the fail-closed tests.</summary>
+    private sealed class ToggleAuditSink : IAuditSink
+    {
+        public bool Failing { get; set; }
+
+        public Task AppendAsync(AuditEvent auditEvent, CancellationToken cancellationToken)
+        {
+            if (Failing) throw new InvalidOperationException("audit unavailable");
+            return Task.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task R1_an_audit_outage_does_not_consume_the_grant()
+    {
+        var clock = new FakeClock();
+        var sink = new ToggleAuditSink();
+        var grants = new InMemoryGrantStore(clock, sink);
+        var reference = new CredentialRef("cred-r1");
+        var grant = await grants.IssueAsync(Alice, reference, Scope(), Operation.Read, "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None);
+
+        sink.Failing = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
+
+        // The redemption was never recorded, so it did not happen: the grant is still usable.
+        sink.Failing = false;
+        Assert.NotNull(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task R1_an_audit_outage_leaves_no_grant_behind()
+    {
+        var clock = new FakeClock();
+        var sink = new ToggleAuditSink { Failing = true };
+        var grants = new InMemoryGrantStore(clock, sink);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            grants.IssueAsync(Alice, new CredentialRef("cred-r1b"), Scope(), Operation.Read, "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None));
+
+        Assert.Equal(0, grants.Count);
+    }
+
+    [Fact]
+    public void R2_a_non_default_port_is_refused()
+    {
+        Assert.Throws<ArgumentException>(() => ResourceScope.Parse("https://api.example.test:8443/v1", "GET"));
+        Assert.Equal("/v1", ResourceScope.Parse("https://api.example.test:443/v1", "GET").Path);
+    }
 }
