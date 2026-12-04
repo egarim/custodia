@@ -1,84 +1,112 @@
-# custodia
+# Custodia
 
-A credential broker for agents. Agents ask for **permission to use** a credential; they never receive
-the credential.
+**Let an AI agent use a password, an API key or a login without ever seeing it.**
 
-> **Status: PR1 of 3 — contracts, policy and a fake vault.** There is no broker host, no transport and
-> no real vault yet. Nothing here is ready to hold a production secret, and this document says which
-> parts are proposals rather than describing an intention as if it were a fact.
+Custodia is a small .NET library (and, later, a service) that stands between agents and secrets. An agent
+does not get the secret. It asks for **permission to do one thing with it**, for example "call
+`GET https://api.example.test/v1/reports` with Alice's key". Custodia checks that request against rules,
+may ask a person to approve it, and then does the call itself. The agent gets the result, never the key.
 
-## What this repository is for
+> **Status: early.** The rules, the one-use permissions and the audit trail work and are tested (26 tests).
+> The service that runs the calls, the approval screen and real vaults do not exist yet. Nothing here is
+> ready to hold a real secret. [What is built and what is not](docs/status.md).
 
-An agent that needs to call an API, open a page or drive a terminal should not be trusted with the
-secret. It should be able to say *"let me read `api.example.test/v1/reports`"* and have something else
-decide whether that is allowed — for a short time, for that resource only, with a record of what
-happened.
+## Why
 
-## Implemented today
+Agents read secrets in the worst places: a `.env` file, a terminal's scrollback, a log, a prompt. Once an agent
+has seen a key, you cannot take it back. Today the answer is "do not give agents keys", which also means a
+person has to step in every time an agent needs to sign in somewhere.
 
-| capability | state |
-| --- | --- |
-| Domain contracts (`PrincipalId`, `CredentialRef`, `ResourceScope`, `ExecutionReceipt`, `AuditEvent`, `PolicyDecision`) | **implemented** |
-| Policy boundary (A1): `Grant` is internal with a private constructor (no `with`, no setters); the grant store and `IProtectedExecutor` are internal; `PolicyDecision` has no public factory, and only an allow carries the capability the store needs to issue. There is no public way to issue or redeem a grant until the broker API exists. In-process code is trusted -- see the threat model | **implemented for the public API** |
-| Deny-by-default policy: HTTPS only (default port), allowlisted hosts, known methods, canonical paths, credential bound to its owner | **implemented** |
-| Fake vault with canary secrets; references opaque, listing scoped to the enrolling principal | **implemented** |
-| Single-use grants: states Available → Reserved → Committed (terminal) plus Revoked/Expired, audience binding, expiry, revocation (decision 0002, in memory) | **implemented** |
-| Audit failure fails closed (A2): once the audit write may have happened the grant stays spent and the caller gets the error | **implemented** (in memory; not atomic with a durable store) |
-| Audit sink (in-memory) with a fail-closed mode | **implemented** |
-| Contract tests C01–C06, C15, F1/F2/F5/F7, R1/R2, A1/A2 boundary tests | **implemented** — 26 tests |
+Custodia makes the safe path the easy one. The key stays in a vault, and the agent gets a narrow, short-lived,
+single-use permission that a person can approve from a phone.
 
-## Proposed, not implemented
+## How it works, in one example
 
-| capability | state |
-| --- | --- |
-| Broker host and its authenticated transport | **not started** |
-| Trusted HTTP executor (allowlisted origin/path/method, fixed template, redirect validation, response redaction) | **not started** |
-| Approval service on a separate authenticated channel | **interface only** |
-| Agent-facing API (list metadata, request approval, check, execute, revoke own grant) | **not started** |
-| Real OS vault adapter | **not started** |
-| Terminal and browser adapters | **blocked by design** until there is an enforceable boundary |
-| SQLite metadata/audit persistence; atomic audit + state (outbox) | **not started** |
-| Public broker API that issues and redeems through the policy (A12) | **not started** |
-| Grant dimensions for provider, effective port and redemption limit (A4); optional-dimension semantics (A5) | **not started** |
-| `Operation` bound to HTTP method (A6) | **not started** |
-| Path scope matcher and path allowlist (A7) | **not started** |
-| At-most-once execution of a committed grant (A10) | **not started** |
+An agent, `build-bot`, needs to read a report from an API that uses Alice's API key.
 
-## Test status
+1. **The agent asks.** "As `build-bot`, I want to `GET https://api.example.test/v1/reports` with the
+   credential `alice/reports-key`." It names the credential by reference. It never has the key.
+2. **The rules decide.** Everything is denied unless a rule allows it: HTTPS only, allowed hosts only, known
+   methods, clean paths, and only credentials the agent may use.
+3. **A person may approve.** For sensitive operations a person is asked on a separate, trusted channel (the
+   approval service is designed, not built yet).
+4. **Custodia gives a permission, not the key.** A grant is good for that exact request, for a few minutes,
+   **once**. It cannot be copied, widened or used by another agent.
+5. **Custodia makes the call.** The trusted executor takes the key out of the vault, makes the request and
+   returns the response to the agent (planned; not built yet).
+6. **Everything is written down.** Every request, approval, use and refusal goes to an audit log, which never
+   contains the secret. If the log cannot be written, nothing is released: the system fails closed.
 
-| id | assertion | status |
-| --- | --- | --- |
-| C01 | metadata is scoped to the enrolling principal and carries no secret | **PASS** |
-| C02 | enumeration by another principal returns nothing | **PASS** |
-| C03 | a forged or missing identity is denied by policy | **PASS** |
-| C04 | wrong audience, operation or resource is denied | **PASS** |
-| C05 | an expired grant is not redeemable | **PASS** |
-| C05b | a revoked grant is not redeemable | **PASS** |
-| C06 | concurrent redemption has exactly one winner | **PASS** |
-| C15 | no canary reaches the audit log or a serialized receipt | **PASS** |
-| R1 | an audit outage on issue leaves no grant; on redemption it fails closed and the grant stays spent (changed by A2: it used to be restored) | **PASS** |
-| A1 | a grant cannot be built or widened outside the assembly; store and executor are not public; issue takes the policy capability, not raw fields; no forgeable allow; the store refuses a null or unbound capability | **PASS** |
-| A2 | a write-then-throw sink leaves the grant committed and a second redemption is refused; concurrent redemption with a yielding sink has one winner and one record; cancellation before the audit is the only release; a revocation during the audit is not overwritten | **PASS** |
-| C07–C14, C16–C20 | replay, approval tampering, provider outage, redirects, echo, crash artifacts, cancellation, restart, rotation, tenant separation, terminal/browser extraction | **NOT TESTED** — the code they exercise does not exist yet |
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant C as Custodia
+    participant P as Person (approval)
+    participant V as Vault
+    participant S as The API
+    A->>C: "GET /v1/reports with alice/reports-key"
+    C->>C: rules: deny unless allowed
+    C-->>P: approve? (when the rule asks for it)
+    P-->>C: yes
+    C->>V: read the key (inside Custodia only)
+    C->>S: the request, with the key
+    S-->>C: response
+    C-->>A: the response, never the key
+    C->>C: audit: who, what, when, result
+```
+
+## What you can use today
+
+The core works and is tested: the **rules** (deny by default), **one-use grants** that only the rules can
+create (no code outside Custodia can build or widen one), the **states** a grant goes through (available,
+reserved, used, revoked, expired), and an **audit trail that fails closed**. A **fake vault** with canary
+secrets proves no secret leaks into logs or receipts.
+
+What is missing before anyone should use it: the broker service and its secure connection, the executor
+that makes the calls, the approval channel, a real vault adapter, persistence, and a few rule dimensions
+(provider, port, how many uses, path rules). The full list, with the tests behind each item, is in
+[docs/status.md](docs/status.md).
+
+## Where it fits
+
+Custodia is meant to be the place secrets live for these projects:
+
+- [Vivarium](https://github.com/egarim/vivarium), the software factory: its build machines and its Supervisor
+  could sign in to staging, call provider APIs or publish, without a person copying a password.
+- [Sentiora Terminal](https://github.com/egarim/sentiora-terminal) and Sentiora Browser: an agent drives a
+  terminal or a browser while Custodia supplies the login. These adapters stay **off** until there is a
+  boundary that can be enforced, because a terminal or browser that holds a secret can show it.
+- [Creatura](https://github.com/egarim/creatura) agents and [Telekinesis](https://github.com/egarim/telekinesis)
+  automation: the same "permission, not the key" model.
+
+## What it does not protect against
+
+Custodia is not magic. Code running **inside** the Custodia process can reach the secrets (that is where the
+calls are made), and an administrator of the machine can too. The real boundary will be a separate broker
+process with an authenticated connection; until then, the design treats everything in-process as trusted.
+The details are in [docs/threat-model.md](docs/threat-model.md). No absolute secrecy claim is made here or
+anywhere.
 
 ## Run it
+
+You need the .NET 10 SDK.
 
 ```bash
 dotnet build -warnaserror
 dotnet test
 ```
 
-The same two commands run on the factory's own computers (Linux, macOS, Windows) before every merge; there is no GitHub Actions workflow.
+The factory runs the same two commands on its own computers (Linux, macOS, Windows) before every merge.
+There is no GitHub Actions workflow.
 
-## Security posture
+## Read more
 
-Deny by default. No agent-facing API returns a secret, and there is no `getSecret` endpoint by design —
-the trusted executor resolves the secret internally and never injects it into a shell, an environment
-variable, an argument or a browser session.
-
-**This does not defend against an OS administrator or a compromised host process.** See
-[`docs/threat-model.md`](docs/threat-model.md); no absolute secrecy claim is made, here or anywhere.
+- [docs/status.md](docs/status.md): what is built, what is not, and the test for each.
+- [docs/threat-model.md](docs/threat-model.md): what Custodia defends against, and what it does not.
+- The independent reviews and the design decisions are in pull requests
+  [#4](https://github.com/egarim/custodia/pull/4), [#5](https://github.com/egarim/custodia/pull/5),
+  [#6](https://github.com/egarim/custodia/pull/6) and [#7](https://github.com/egarim/custodia/pull/7).
 
 ## Licence
 
-See [`LICENSE`](LICENSE).
+See [LICENSE](LICENSE).
