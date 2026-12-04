@@ -9,16 +9,17 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | capability | state |
 | --- | --- |
 | Domain contracts (`PrincipalId`, `CredentialRef`, `ResourceScope`, `ExecutionReceipt`, `AuditEvent`, `PolicyDecision`) | **implemented** |
-| Policy boundary (A1): `Grant` is internal with a private constructor (no `with`, no setters); the grant store and `IProtectedExecutor` are internal; `PolicyDecision` has no public factory, and only an allow carries the capability the store needs to issue. There is no public way to issue or redeem a grant until the broker API exists. In-process code is trusted -- see the threat model | **implemented for the public API** |
+| Policy boundary (A1): `Grant` is internal with a private constructor (no `with`, no setters); the grant store and `IProtectedExecutor` are internal; `PolicyDecision` has no public factory, and only an allow carries the capability the store needs to issue. The only public way to issue or redeem a grant is the broker API (A12), which goes through the policy. In-process code is trusted -- see the threat model | **implemented for the public API** |
 | Deny-by-default policy: HTTPS only (default port), allowlisted hosts, known methods, canonical paths, credential bound to its owner | **implemented** |
 | Fake vault with canary secrets; references opaque, listing scoped to the enrolling principal | **implemented** |
 | Single-use grants: states Available → Reserved → Committed (terminal) plus Revoked/Expired, audience binding, expiry, revocation (decision 0002, in memory) | **implemented** |
 | Grant binds provider, effective port and use limit (A4): the policy binds the credential provider's name, port 443 and a use limit of 1; a use through another provider, to another port, or past the limit returns `GrantUseResult.Denied`, does not release the grant and does not consume it. An unspecified provider, port or use limit cannot be minted (A5 for these three dimensions) | **implemented** (in memory) |
-| Operation bound to its HTTP method (A6): a grant stores the exact `Method` of the scope the policy evaluated, and a use that names any other method (another verb, other case, blank or null) returns `GrantUseResult.Denied`, does not release the grant and does not consume it | **implemented** (in memory; no executor or broker API uses it yet) |
+| Operation bound to its HTTP method (A6): a grant stores the exact `Method` of the scope the policy evaluated, and a use that names any other method (another verb, other case, blank or null) returns `GrantUseResult.Denied`, does not release the grant and does not consume it | **implemented** (in memory; the broker API uses it, no real executor yet) |
 | Path matcher and per-credential path allowlist (A7): one `PathMatcher` in Core normalizes a path (dot segments and percent-encoded dot segments collapse) and matches it exactly against an allowlist; every path check in `DenyByDefaultPolicy` goes through it. The policy denies a non-canonical path outright, so a grant binds only the canonical path, and when it is built with per-credential path allowlists a credential reaches only its own listed paths and a credential with no list reaches none. A policy built without allowlists keeps only the canonical-path check | **implemented** (in memory; allowlists are configured at construction) |
+| Public broker API (A12, REQ-9): `PublicBrokerApi.RequestAsync` evaluates `DenyByDefaultPolicy` for the principal a registered agent acts for and issues only an allow (five-minute lifetime, use limit 1, audience bound to the agent), returning a `BrokerGrant` handle with no secret or credential reference, or null on any deny. `ExecuteAsync` refuses a URL other than the granted one before the use, then uses the grant through the store (agent, principal, provider, port, exact method, expiry, single use) and hands only a released grant to the internal executor; a failure carries no secret and consumes nothing. No member takes or returns a secret, the store, the capability or the internal grant; there is no public constructor (the host composes it) | **implemented** (in memory; no host, transport or real executor yet) |
 | Audit failure fails closed (A2): once the audit write may have happened the grant stays spent and the caller gets the error | **implemented** (in memory; not atomic with a durable store) |
 | Audit sink (in-memory) with a fail-closed mode | **implemented** |
-| Contract tests C01–C06, C15, F1/F2/F5/F7, R1/R2, A1/A2 boundary tests, T01–T09 grant binding tests, A6 method-binding attack tests, P01–P05 and P10–P15 path matcher tests | **implemented** — 59 tests |
+| Contract tests C01–C06, C15, F1/F2/F5/F7, R1/R2, A1/A2 boundary tests, T01–T09 grant binding tests, A6 method-binding attack tests, P01–P05 and P10–P15 path matcher tests, B01–B10 broker API tests | **implemented** — 88 tests |
 
 ## Proposed, not implemented
 
@@ -27,11 +28,10 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | Broker host and its authenticated transport | **not started** |
 | Trusted HTTP executor (allowlisted origin/path/method, fixed template, redirect validation, response redaction) | **not started** |
 | Approval service on a separate authenticated channel | **interface only** |
-| Agent-facing API (list metadata, request approval, check, execute, revoke own grant) | **not started** |
+| Agent-facing API beyond request and execute (list metadata, request approval, check, revoke own grant), and the transport that authenticates the agent | **not started** |
 | Real OS vault adapter | **not started** |
 | Terminal and browser adapters | **blocked by design** until there is an enforceable boundary |
 | SQLite metadata/audit persistence; atomic audit + state (outbox) | **not started** |
-| Public broker API that issues and redeems through the policy (A12) | **not started** |
 | Optional-dimension semantics (A5) for body digest, content type and headers (these dimensions do not exist yet) | **not started** |
 | At-most-once execution of a committed grant (A10) | **not started** |
 
@@ -71,5 +71,15 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | P13 | escapes the matcher does not decode (`%2f`, `%252e`, `%c0%ae`), backslashes, empty segments, queries, fragments and control characters are refused; a non-canonical allowlist entry never matches | **PASS** |
 | P14 | `Normalize` keeps `..` above the root at the root, keeps trailing slashes, decodes only `%2e`, and refuses a null or relative path | **PASS** |
 | P15 | the policy refuses a non-canonical allowlist entry or an unnamed credential, and copies the list so it cannot be widened later | **PASS** |
+| B01 | `RequestAsync` for `build-bot` (acting for alice), `GET https://api.example.test/v1/reports`, `alice/reports-key` returns an `Available` grant with no secret, credential value or raw key | **PASS** |
+| B02 | the same request for `mallory` (or an unregistered agent) returns null and adds no grant to the store | **PASS** |
+| B03 | an execute with the exact agent, method and URL succeeds, marks the grant used exactly once, and the canary the executor applied is in no result or audit | **PASS** |
+| B04 | a second execute, another agent (same or other principal), method, case, path, host, port, scheme or query, or an execute after expiry fails, does not execute and puts no secret in a result; an executor error leaks nothing and leaves the grant spent | **PASS** |
+| B05 | reflection: `PublicBrokerApi` exposes only `RequestAsync`, `ExecuteAsync` and `GrantLifetime`, no public constructor, and no member takes or returns a `string`/`ReadOnlyMemory<char>` or names `Secret`/`CredentialValue`; neither do the types it hands out | **PASS** |
+| B06 | no public member exposes the store, the capability, a policy decision, the internal grant or the executor; the handle and result cannot be built, copied or set | **PASS** |
+| B07 | attack: 18 requests outside the policy (paths, methods, hosts, ports, encodings, other credentials, other agents, nulls) create no grant | **PASS** |
+| B08 | attack: a forged or field-rewritten handle and another agent's own grant cannot reserve, widen or spend a grant; only the exact execute moves it from Available to Used | **PASS** |
+| B09 | attack: a grant issued by another broker is not executable through this one | **PASS** |
+| B10 | attack: 32 concurrent executes of one grant execute once | **PASS** |
 | C07–C14, C16–C20 | replay, approval tampering, provider outage, redirects, echo, crash artifacts, cancellation, restart, rotation, tenant separation, terminal/browser extraction | **NOT TESTED** — the code they exercise does not exist yet |
 
