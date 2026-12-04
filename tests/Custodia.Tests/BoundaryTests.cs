@@ -52,13 +52,16 @@ public sealed class BoundaryTests
             Assert.False(type.IsVisible, $"{type.Name} must not be public");
 
         // The whole public surface of Custodia.Core, so adding an authority-bearing public type fails here.
+        // T-CUS-04 (A12) added the public broker API and its value types (AgentId, BrokerGrant,
+        // BrokerGrantState, ExecuteRequest, ExecutionResult, GrantRequest, PublicBrokerApi); BrokerApiTests
+        // proves none of them carries a secret or exposes the store, the capability or the internal grant.
         var exported = Core.GetExportedTypes().Select(type => type.Name).OrderBy(name => name, StringComparer.Ordinal).ToArray();
         Assert.Equal(new[]
         {
-            "ApprovalRequest", "AuditEvent", "CredentialMetadata", "CredentialRef", "DenyByDefaultPolicy",
-            "ExecutionReceipt", "FakeClock", "GrantId", "IApprovalService", "IAuditSink", "IClock",
-            "ICredentialProvider", "IPolicyEvaluator", "InMemoryAuditSink", "Operation", "PolicyDecision",
-            "PrincipalId", "ResourceScope",
+            "AgentId", "ApprovalRequest", "AuditEvent", "BrokerGrant", "BrokerGrantState", "CredentialMetadata", "CredentialRef",
+            "DenyByDefaultPolicy", "ExecuteRequest", "ExecutionReceipt", "ExecutionResult", "FakeClock", "GrantId", "GrantRequest",
+            "IApprovalService", "IAuditSink", "IClock", "ICredentialProvider", "IPolicyEvaluator", "InMemoryAuditSink", "Operation",
+            "PolicyDecision", "PrincipalId", "PublicBrokerApi", "ResourceScope",
         }, exported);
     }
 
