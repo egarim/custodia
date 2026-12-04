@@ -35,6 +35,39 @@ public sealed class ContractTests
     private static ResourceScope Scope(string host = "api.example.test", string path = "/v1/thing", string method = "GET")
         => new("https", host, path, method);
 
+    /// <summary>
+    /// A1: the only way to issue is through a policy allow. Tests go the same way a broker would: ask the
+    /// policy, then hand its capability to the store.
+    /// </summary>
+    private static Task<Grant> IssueAllowed(
+        DenyByDefaultPolicy policy, InMemoryGrantStore grants, PrincipalId principal, CredentialRef credential,
+        string audience, string nonce, TimeSpan lifetime)
+    {
+        var decision = policy.Evaluate(principal, credential, Scope(), Operation.Read);
+        Assert.True(decision.Allowed, decision.Reason);
+        return grants.IssueAsync(decision.Grant!, audience, nonce, lifetime, CancellationToken.None);
+    }
+
+    /// <summary>A policy allow for Alice over a credential she enrolled, for tests that build their own store.</summary>
+    internal static async Task<AllowedGrant> AliceMayRead()
+    {
+        var clock = new FakeClock();
+        var vault = new FakeCredentialProvider();
+        var policy = new DenyByDefaultPolicy(new[] { "api.example.test" }, clock, vault.OwnerOf);
+        var reference = await vault.EnrollAsync(Alice, "Alice API key", FakeCredentialProvider.CanaryPrefix + "w", CancellationToken.None);
+        var decision = policy.Evaluate(Alice, reference, Scope(), Operation.Read);
+        Assert.True(decision.Allowed, decision.Reason);
+        return decision.Grant!;
+    }
+
+    /// <summary>A store with its own sink and a grant issued through the policy.</summary>
+    internal static async Task<(InMemoryGrantStore Grants, Grant Grant)> AliceGrant(IAuditSink sink)
+    {
+        var grants = new InMemoryGrantStore(new FakeClock(), sink);
+        var grant = await grants.IssueAsync(await AliceMayRead(), "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None);
+        return (grants, grant);
+    }
+
     [Fact]
     public async Task C01_metadata_is_scoped_to_the_enrolling_principal_and_carries_no_secret()
     {
@@ -94,7 +127,7 @@ public sealed class ContractTests
         // F2: holding a reference is not permission to spend it -- the credential must be the principal's.
         Assert.False(policy.Evaluate(Bob, reference, Scope(), Operation.Read).Allowed);
 
-        var grant = await grants.IssueAsync(Alice, reference, Scope(), Operation.Read, "audience-a", "nonce-1", TimeSpan.FromMinutes(5), CancellationToken.None);
+        var grant = await IssueAllowed(policy, grants, Alice, reference, "audience-a", "nonce-1", TimeSpan.FromMinutes(5));
 
         // F4: a wrong-audience attempt is refused and does not consume the grant.
         Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "audience-b", CancellationToken.None));
@@ -107,9 +140,9 @@ public sealed class ContractTests
     [Fact]
     public async Task C05_an_expired_grant_is_not_redeemable()
     {
-        var (vault, clock, _, grants, _) = NewWorld();
+        var (vault, clock, _, grants, policy) = NewWorld();
         var reference = await vault.EnrollAsync(Alice, "Alice API key", FakeCredentialProvider.CanaryPrefix + "e", CancellationToken.None);
-        var grant = await grants.IssueAsync(Alice, reference, Scope(), Operation.Read, "aud", "nonce", TimeSpan.FromMinutes(1), CancellationToken.None);
+        var grant = await IssueAllowed(policy, grants, Alice, reference, "aud", "nonce", TimeSpan.FromMinutes(1));
 
         clock.Advance(TimeSpan.FromMinutes(2));
 
@@ -119,9 +152,9 @@ public sealed class ContractTests
     [Fact]
     public async Task C05b_a_revoked_grant_is_not_redeemable()
     {
-        var (vault, _, _, grants, _) = NewWorld();
+        var (vault, _, _, grants, policy) = NewWorld();
         var reference = await vault.EnrollAsync(Alice, "Alice API key", FakeCredentialProvider.CanaryPrefix + "r", CancellationToken.None);
-        var grant = await grants.IssueAsync(Alice, reference, Scope(), Operation.Read, "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None);
+        var grant = await IssueAllowed(policy, grants, Alice, reference, "aud", "nonce", TimeSpan.FromMinutes(5));
 
         await grants.RevokeAsync(grant.Id, CancellationToken.None);
 
@@ -131,12 +164,9 @@ public sealed class ContractTests
     [Fact]
     public async Task C06_concurrent_redemption_has_exactly_one_winner()
     {
-        var clock = new FakeClock();
         // A sink that yields is what makes this a concurrency test: with a synchronous sink the attempts
         // never interleave, which is why the first version passed with the lock deleted (F3).
-        var grants = new InMemoryGrantStore(clock, new YieldingAuditSink());
-        var reference = new CredentialRef("cred-c06");
-        var grant = await grants.IssueAsync(Alice, reference, Scope(), Operation.Read, "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None);
+        var (grants, grant) = await AliceGrant(new YieldingAuditSink());
 
         var attempts = Enumerable.Range(0, 64)
             .Select(_ => Task.Run(() => grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None)))
@@ -187,10 +217,10 @@ public sealed class ContractTests
     [Fact]
     public async Task C15_no_canary_reaches_the_audit_log_or_a_serialized_receipt()
     {
-        var (vault, clock, audit, grants, _) = NewWorld();
+        var (vault, clock, audit, grants, policy) = NewWorld();
         var secret = FakeCredentialProvider.CanaryPrefix + Guid.NewGuid().ToString("N");
         var reference = await vault.EnrollAsync(Alice, "Alice API key", secret, CancellationToken.None);
-        var grant = await grants.IssueAsync(Alice, reference, Scope(), Operation.Read, "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None);
+        var grant = await IssueAllowed(policy, grants, Alice, reference, "aud", "nonce", TimeSpan.FromMinutes(5));
         await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None);
 
         var receipt = new ExecutionReceipt(grant.Id, Alice, Scope(), Operation.Read, 200, clock.UtcNow, Redacted: true);
@@ -217,21 +247,20 @@ public sealed class ContractTests
     }
 
     [Fact]
-    public async Task R1_an_audit_outage_does_not_consume_the_grant()
+    public async Task R1_an_audit_outage_on_redemption_fails_closed_and_the_grant_stays_spent()
     {
-        var clock = new FakeClock();
+        // Changed by A2 (decision 0002): this test used to assert that the grant came back after an audit
+        // outage. The sink cannot say whether a failed write happened, and restoring is what let a
+        // write-then-throw sink un-spend a grant (A2_*). So the caller gets the error, and the grant is gone.
         var sink = new ToggleAuditSink();
-        var grants = new InMemoryGrantStore(clock, sink);
-        var reference = new CredentialRef("cred-r1");
-        var grant = await grants.IssueAsync(Alice, reference, Scope(), Operation.Read, "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None);
+        var (grants, grant) = await AliceGrant(sink);
 
         sink.Failing = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() => grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
 
-        // The redemption was never recorded, so it did not happen: the grant is still usable.
         sink.Failing = false;
-        Assert.NotNull(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
         Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
+        Assert.Equal(GrantState.Committed, grants.StateOf(grant.Id));
     }
 
     [Fact]
@@ -240,9 +269,10 @@ public sealed class ContractTests
         var clock = new FakeClock();
         var sink = new ToggleAuditSink { Failing = true };
         var grants = new InMemoryGrantStore(clock, sink);
+        var allowed = await AliceMayRead();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            grants.IssueAsync(Alice, new CredentialRef("cred-r1b"), Scope(), Operation.Read, "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None));
+            grants.IssueAsync(allowed, "aud", "nonce", TimeSpan.FromMinutes(5), CancellationToken.None));
 
         Assert.Equal(0, grants.Count);
     }

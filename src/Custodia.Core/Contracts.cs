@@ -59,16 +59,93 @@ public sealed record ApprovalRequest(
     DateTimeOffset ExpiresAt,
     string Nonce);
 
-public sealed record Grant(
-    GrantId Id,
-    PrincipalId Principal,
-    CredentialRef Credential,
-    ResourceScope Resource,
-    Operation Operation,
-    DateTimeOffset IssuedAt,
-    DateTimeOffset ExpiresAt,
-    string Audience,
-    string Nonce);
+/// <summary>
+/// The policy's allow, as a capability: the exact principal, credential, resource and operation it
+/// evaluated. Only <see cref="PolicyDecision"/> mints one, and only on an allow (A1). The grant store
+/// takes this rather than raw fields, so "the policy was not called" does not type-check.
+///
+/// Internal on purpose. In-process code is trusted: reflection or an assembly that spoofs the
+/// `InternalsVisibleTo` name can still reach it. The real boundary is a separate broker process, which
+/// is not built yet.
+/// </summary>
+internal sealed class AllowedGrant
+{
+    private AllowedGrant(PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation)
+    {
+        Principal = principal;
+        Credential = credential;
+        Resource = resource;
+        Operation = operation;
+    }
+
+    public PrincipalId Principal { get; }
+    public CredentialRef Credential { get; }
+    public ResourceScope Resource { get; }
+    public Operation Operation { get; }
+
+    /// <summary>Called only by <see cref="PolicyDecision.Allow"/>. Refuses an unbound dimension.</summary>
+    internal static AllowedGrant Mint(PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation)
+    {
+        var allowed = new AllowedGrant(principal, credential, resource, operation);
+        allowed.EnsureBound();
+        return allowed;
+    }
+
+    /// <summary>
+    /// Throws if any dimension is null, default or blank. The store calls this again, because a
+    /// capability built with <c>RuntimeHelpers.GetUninitializedObject</c> never went through Mint.
+    /// </summary>
+    internal void EnsureBound()
+    {
+        if (string.IsNullOrWhiteSpace(Principal.Value)) throw new ArgumentException("a grant requires a principal");
+        if (string.IsNullOrWhiteSpace(Credential.Value)) throw new ArgumentException("a grant requires a credential reference");
+        if (Resource is null
+            || string.IsNullOrWhiteSpace(Resource.Scheme) || string.IsNullOrWhiteSpace(Resource.Host)
+            || string.IsNullOrWhiteSpace(Resource.Path) || string.IsNullOrWhiteSpace(Resource.Method))
+            throw new ArgumentException("a grant requires a complete resource scope");
+        if (!Enum.IsDefined(Operation)) throw new ArgumentException("a grant requires a known operation");
+    }
+}
+
+/// <summary>
+/// A single-use grant. An internal class, not a record: no public constructor, no <c>with</c>, no
+/// setters (A1). The only way to make one is <see cref="Issue"/>, which needs an <see cref="AllowedGrant"/>.
+/// </summary>
+internal sealed class Grant
+{
+    private Grant(GrantId id, AllowedGrant allowed, DateTimeOffset issuedAt, DateTimeOffset expiresAt, string audience, string nonce)
+    {
+        Id = id;
+        Principal = allowed.Principal;
+        Credential = allowed.Credential;
+        Resource = allowed.Resource;
+        Operation = allowed.Operation;
+        IssuedAt = issuedAt;
+        ExpiresAt = expiresAt;
+        Audience = audience;
+        Nonce = nonce;
+    }
+
+    public GrantId Id { get; }
+    public PrincipalId Principal { get; }
+    public CredentialRef Credential { get; }
+    public ResourceScope Resource { get; }
+    public Operation Operation { get; }
+    public DateTimeOffset IssuedAt { get; }
+    public DateTimeOffset ExpiresAt { get; }
+    public string Audience { get; }
+    public string Nonce { get; }
+
+    internal static Grant Issue(AllowedGrant allowed, DateTimeOffset issuedAt, DateTimeOffset expiresAt, string audience, string nonce)
+    {
+        ArgumentNullException.ThrowIfNull(allowed);
+        allowed.EnsureBound();
+        return new Grant(new GrantId(Guid.NewGuid()), allowed, issuedAt, expiresAt, audience, nonce);
+    }
+}
+
+/// <summary>Decision 0002. Committed, Revoked and Expired are terminal; only Reserved may go back to Available.</summary>
+internal enum GrantState { Available, Reserved, Committed, Revoked, Expired }
 
 public sealed record ExecutionReceipt(
     GrantId Grant,
@@ -89,10 +166,35 @@ public sealed record AuditEvent(
     string Outcome,
     string? Detail);
 
-public sealed record PolicyDecision(bool Allowed, string Reason, DateTimeOffset DecidedAt)
+/// <summary>
+/// What the policy decided and why. A sealed class with a private constructor and no public factory
+/// (A1): a consumer can read a decision, not forge one. An allow carries the <see cref="AllowedGrant"/>
+/// capability the grant store requires; a deny carries none.
+/// </summary>
+public sealed class PolicyDecision
 {
-    public static PolicyDecision Deny(string reason, DateTimeOffset at) => new(false, reason, at);
-    public static PolicyDecision Allow(string reason, DateTimeOffset at) => new(true, reason, at);
+    private PolicyDecision(bool allowed, string reason, DateTimeOffset decidedAt, AllowedGrant? grant)
+    {
+        Allowed = allowed;
+        Reason = reason;
+        DecidedAt = decidedAt;
+        Grant = grant;
+    }
+
+    public bool Allowed { get; }
+    public string Reason { get; }
+    public DateTimeOffset DecidedAt { get; }
+
+    /// <summary>The capability to issue exactly what was evaluated; null on a deny.</summary>
+    internal AllowedGrant? Grant { get; }
+
+    internal static PolicyDecision Deny(string reason, DateTimeOffset at) => new(false, reason, at, null);
+
+    internal static PolicyDecision Allow(
+        PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation, string reason, DateTimeOffset at)
+        => new(true, reason, at, AllowedGrant.Mint(principal, credential, resource, operation));
+
+    public override string ToString() => $"{(Allowed ? "allow" : "deny")}: {Reason}";
 }
 
 public interface IClock
@@ -127,13 +229,14 @@ public interface IPolicyEvaluator
     PolicyDecision Evaluate(PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation);
 }
 
-public interface IGrantStore
+/// <summary>
+/// Internal (A1): the store holds authority, so it is not part of the application surface. Issuing
+/// takes the policy's <see cref="AllowedGrant"/>, never raw principal/credential/scope fields.
+/// </summary>
+internal interface IGrantStore
 {
     Task<Grant> IssueAsync(
-        PrincipalId principal,
-        CredentialRef credential,
-        ResourceScope resource,
-        Operation operation,
+        AllowedGrant allowed,
         string audience,
         string nonce,
         TimeSpan lifetime,
@@ -142,6 +245,7 @@ public interface IGrantStore
     /// <summary>
     /// Redeems a grant exactly once. Returns null when it is unknown, expired, revoked, already used, or
     /// when the principal or audience do not match -- and only a matching redemption consumes it (F4).
+    /// Throws if the audit write fails or may have happened; the grant then stays Committed (A2).
     /// </summary>
     Task<Grant?> RedeemAsync(GrantId id, PrincipalId principal, string audience, CancellationToken cancellationToken);
 
@@ -163,7 +267,12 @@ public interface IApprovalService
     Task<bool> ApproveAsync(Guid requestId, PrincipalId approver, string nonce, CancellationToken cancellationToken);
 }
 
-public interface IProtectedExecutor
+/// <summary>
+/// Internal (A1): it takes a <see cref="Grant"/>, which is authority, so it cannot be public. No
+/// implementation exists yet; the future broker will call it once per committed grant. Double execution
+/// of one committed grant (A10) is still open.
+/// </summary>
+internal interface IProtectedExecutor
 {
     Task<ExecutionReceipt> ExecuteAsync(Grant grant, CancellationToken cancellationToken);
 }

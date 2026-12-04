@@ -6,4 +6,10 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- Tests reach the internal store and grant. A convenience, not a boundary: the name is not
+         strong-named and can be spoofed, so in-process code is trusted (see docs/threat-model.md). -->
+    <InternalsVisibleTo Include="Custodia.Tests" />
+  </ItemGroup>
+
 </Project>

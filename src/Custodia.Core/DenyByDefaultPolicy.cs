@@ -60,7 +60,8 @@ public sealed class DenyByDefaultPolicy : IPolicyEvaluator
         return operation switch
         {
             Operation.Read or Operation.Write or Operation.Execute =>
-                PolicyDecision.Allow($"{operation} on an allowlisted resource", now),
+                // The allow carries exactly the dimensions evaluated here; the store issues those, nothing else.
+                PolicyDecision.Allow(principal, credential, resource, operation, $"{operation} on an allowlisted resource", now),
             Operation.Approve => PolicyDecision.Deny("approval is not delegated through this policy", now),
             _ => PolicyDecision.Deny($"unknown operation '{operation}'", now),
         };
