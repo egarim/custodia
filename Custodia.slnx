@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Custodia.Core/Custodia.Core.csproj" />
+    <Project Path="src/Custodia.Providers.Fake/Custodia.Providers.Fake.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Custodia.Tests/Custodia.Tests.csproj" />
+  </Folder>
+</Solution>

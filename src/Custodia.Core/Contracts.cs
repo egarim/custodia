@@ -1,0 +1,283 @@
+namespace Custodia.Core;
+
+// The vocabulary from custodia#2. Everything here is a value: no secret ever appears in one of these
+// types, and `CredentialRef` is an opaque reference rather than a bearer token -- possessing it is not
+// authorisation, which is why the policy evaluates it rather than trusting it.
+
+public readonly record struct PrincipalId(string Value);
+
+public readonly record struct CredentialRef(string Value);
+
+public readonly record struct GrantId(Guid Value);
+
+/// <summary>
+/// A canonical resource: scheme, host, path and method.
+///
+/// Construct it with <see cref="Parse"/> when it comes from a URL. The record constructor stays public
+/// because the policy is called with one, but building one by hand is how `//evil.test` got past the
+/// first review (F1): `new Uri("https://api.example.test", "//evil.test/v1")` resolves to a different
+/// host entirely. <see cref="Parse"/> is the canonicaliser, and the policy re-checks its output anyway --
+/// a policy that trusts its input is not a policy.
+/// </summary>
+public sealed record ResourceScope(string Scheme, string Host, string Path, string Method)
+{
+    public override string ToString() => $"{Scheme}://{Host}{Path} [{Method}]";
+
+    /// <summary>Parses an absolute HTTPS URL into a canonical scope. Rejects query, fragment and userinfo.</summary>
+    public static ResourceScope Parse(string absoluteUrl, string method)
+    {
+        if (string.IsNullOrWhiteSpace(absoluteUrl))
+            throw new ArgumentException("a resource scope requires a URL", nameof(absoluteUrl));
+        if (!Uri.TryCreate(absoluteUrl, UriKind.Absolute, out var uri))
+            throw new ArgumentException("a resource scope requires an absolute URL", nameof(absoluteUrl));
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"scheme '{uri.Scheme}' is not permitted", nameof(absoluteUrl));
+        if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+            throw new ArgumentException("a resource scope must not carry a query or fragment", nameof(absoluteUrl));
+        // R2: a non-default port is a different destination. Dropping it made https://host:8443 look
+        // like https://host, and the policy has no port dimension to check.
+        if (!uri.IsDefaultPort)
+            throw new ArgumentException("a resource scope must use the default https port", nameof(absoluteUrl));
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            throw new ArgumentException("a resource scope must not carry userinfo", nameof(absoluteUrl));
+
+        // Uri.AbsolutePath is already normalised: it cannot start with "//", cannot contain "..", and
+        // percent-escapes are decoded. The policy checks the shape again rather than trusting whatever a
+        // caller passed to the record constructor.
+        return new ResourceScope("https", uri.Host.ToLowerInvariant(), uri.AbsolutePath, method.ToUpperInvariant());
+    }
+}
+
+public enum Operation { Read, Write, Execute, Approve }
+
+public sealed record ApprovalRequest(
+    Guid Id,
+    PrincipalId Principal,
+    CredentialRef Credential,
+    ResourceScope Resource,
+    Operation Operation,
+    DateTimeOffset ExpiresAt,
+    string Nonce);
+
+/// <summary>
+/// The policy's allow, as a capability: the exact principal, credential, resource and operation it
+/// evaluated. Only <see cref="PolicyDecision"/> mints one, and only on an allow (A1). The grant store
+/// takes this rather than raw fields, so "the policy was not called" does not type-check.
+///
+/// Internal on purpose. In-process code is trusted: reflection or an assembly that spoofs the
+/// `InternalsVisibleTo` name can still reach it. The real boundary is a separate broker process, which
+/// is not built yet.
+/// </summary>
+internal sealed class AllowedGrant
+{
+    private AllowedGrant(PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation)
+    {
+        Principal = principal;
+        Credential = credential;
+        Resource = resource;
+        Operation = operation;
+    }
+
+    public PrincipalId Principal { get; }
+    public CredentialRef Credential { get; }
+    public ResourceScope Resource { get; }
+    public Operation Operation { get; }
+
+    /// <summary>Called only by <see cref="PolicyDecision.Allow"/>. Refuses an unbound dimension.</summary>
+    internal static AllowedGrant Mint(PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation)
+    {
+        var allowed = new AllowedGrant(principal, credential, resource, operation);
+        allowed.EnsureBound();
+        return allowed;
+    }
+
+    /// <summary>
+    /// Throws if any dimension is null, default or blank. The store calls this again, because a
+    /// capability built with <c>RuntimeHelpers.GetUninitializedObject</c> never went through Mint.
+    /// </summary>
+    internal void EnsureBound()
+    {
+        if (string.IsNullOrWhiteSpace(Principal.Value)) throw new ArgumentException("a grant requires a principal");
+        if (string.IsNullOrWhiteSpace(Credential.Value)) throw new ArgumentException("a grant requires a credential reference");
+        if (Resource is null
+            || string.IsNullOrWhiteSpace(Resource.Scheme) || string.IsNullOrWhiteSpace(Resource.Host)
+            || string.IsNullOrWhiteSpace(Resource.Path) || string.IsNullOrWhiteSpace(Resource.Method))
+            throw new ArgumentException("a grant requires a complete resource scope");
+        if (!Enum.IsDefined(Operation)) throw new ArgumentException("a grant requires a known operation");
+    }
+}
+
+/// <summary>
+/// A single-use grant. An internal class, not a record: no public constructor, no <c>with</c>, no
+/// setters (A1). The only way to make one is <see cref="Issue"/>, which needs an <see cref="AllowedGrant"/>.
+/// </summary>
+internal sealed class Grant
+{
+    private Grant(GrantId id, AllowedGrant allowed, DateTimeOffset issuedAt, DateTimeOffset expiresAt, string audience, string nonce)
+    {
+        Id = id;
+        Principal = allowed.Principal;
+        Credential = allowed.Credential;
+        Resource = allowed.Resource;
+        Operation = allowed.Operation;
+        IssuedAt = issuedAt;
+        ExpiresAt = expiresAt;
+        Audience = audience;
+        Nonce = nonce;
+    }
+
+    public GrantId Id { get; }
+    public PrincipalId Principal { get; }
+    public CredentialRef Credential { get; }
+    public ResourceScope Resource { get; }
+    public Operation Operation { get; }
+    public DateTimeOffset IssuedAt { get; }
+    public DateTimeOffset ExpiresAt { get; }
+    public string Audience { get; }
+    public string Nonce { get; }
+
+    internal static Grant Issue(AllowedGrant allowed, DateTimeOffset issuedAt, DateTimeOffset expiresAt, string audience, string nonce)
+    {
+        ArgumentNullException.ThrowIfNull(allowed);
+        allowed.EnsureBound();
+        return new Grant(new GrantId(Guid.NewGuid()), allowed, issuedAt, expiresAt, audience, nonce);
+    }
+}
+
+/// <summary>Decision 0002. Committed, Revoked and Expired are terminal; only Reserved may go back to Available.</summary>
+internal enum GrantState { Available, Reserved, Committed, Revoked, Expired }
+
+public sealed record ExecutionReceipt(
+    GrantId Grant,
+    PrincipalId Principal,
+    ResourceScope Resource,
+    Operation Operation,
+    int StatusCode,
+    DateTimeOffset At,
+    bool Redacted);
+
+public sealed record AuditEvent(
+    Guid Id,
+    DateTimeOffset At,
+    string Kind,
+    PrincipalId? Principal,
+    CredentialRef? Credential,
+    ResourceScope? Resource,
+    string Outcome,
+    string? Detail);
+
+/// <summary>
+/// What the policy decided and why. A sealed class with a private constructor and no public factory
+/// (A1): a consumer can read a decision, not forge one. An allow carries the <see cref="AllowedGrant"/>
+/// capability the grant store requires; a deny carries none.
+/// </summary>
+public sealed class PolicyDecision
+{
+    private PolicyDecision(bool allowed, string reason, DateTimeOffset decidedAt, AllowedGrant? grant)
+    {
+        Allowed = allowed;
+        Reason = reason;
+        DecidedAt = decidedAt;
+        Grant = grant;
+    }
+
+    public bool Allowed { get; }
+    public string Reason { get; }
+    public DateTimeOffset DecidedAt { get; }
+
+    /// <summary>The capability to issue exactly what was evaluated; null on a deny.</summary>
+    internal AllowedGrant? Grant { get; }
+
+    internal static PolicyDecision Deny(string reason, DateTimeOffset at) => new(false, reason, at, null);
+
+    internal static PolicyDecision Allow(
+        PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation, string reason, DateTimeOffset at)
+        => new(true, reason, at, AllowedGrant.Mint(principal, credential, resource, operation));
+
+    public override string ToString() => $"{(Allowed ? "allow" : "deny")}: {Reason}";
+}
+
+public interface IClock
+{
+    DateTimeOffset UtcNow { get; }
+}
+
+/// <summary>
+/// Stores credentials and hands out opaque references. <see cref="ResolveSecretAsync"/> is for the
+/// trusted executor only, takes the principal so the provider can refuse a caller that does not own the
+/// reference, and must never surface through an agent-facing API.
+/// </summary>
+public interface ICredentialProvider
+{
+    Task<CredentialRef> EnrollAsync(PrincipalId owner, string displayName, string secret, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<CredentialMetadata>> ListAsync(PrincipalId owner, CancellationToken cancellationToken);
+
+    Task<string?> ResolveSecretAsync(CredentialRef reference, PrincipalId principal, CancellationToken cancellationToken);
+
+    Task RevokeAsync(CredentialRef reference, PrincipalId principal, CancellationToken cancellationToken);
+
+    /// <summary>The principal that enrolled a reference, or null. Used by the policy to bind them.</summary>
+    PrincipalId? OwnerOf(CredentialRef reference);
+}
+
+/// <summary>What an agent may see about a credential: a reference and a display name, never a secret.</summary>
+public sealed record CredentialMetadata(CredentialRef Reference, string DisplayName);
+
+public interface IPolicyEvaluator
+{
+    PolicyDecision Evaluate(PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation);
+}
+
+/// <summary>
+/// Internal (A1): the store holds authority, so it is not part of the application surface. Issuing
+/// takes the policy's <see cref="AllowedGrant"/>, never raw principal/credential/scope fields.
+/// </summary>
+internal interface IGrantStore
+{
+    Task<Grant> IssueAsync(
+        AllowedGrant allowed,
+        string audience,
+        string nonce,
+        TimeSpan lifetime,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Redeems a grant exactly once. Returns null when it is unknown, expired, revoked, already used, or
+    /// when the principal or audience do not match -- and only a matching redemption consumes it (F4).
+    /// Throws if the audit write fails or may have happened; the grant then stays Committed (A2).
+    /// </summary>
+    Task<Grant?> RedeemAsync(GrantId id, PrincipalId principal, string audience, CancellationToken cancellationToken);
+
+    Task RevokeAsync(GrantId id, CancellationToken cancellationToken);
+}
+
+public interface IApprovalService
+{
+    Task<ApprovalRequest> RequestAsync(
+        PrincipalId principal,
+        CredentialRef credential,
+        ResourceScope resource,
+        Operation operation,
+        string nonce,
+        TimeSpan lifetime,
+        CancellationToken cancellationToken);
+
+    /// <summary>Approval happens on a separate authenticated channel; the nonce binds it to the request.</summary>
+    Task<bool> ApproveAsync(Guid requestId, PrincipalId approver, string nonce, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Internal (A1): it takes a <see cref="Grant"/>, which is authority, so it cannot be public. No
+/// implementation exists yet; the future broker will call it once per committed grant. Double execution
+/// of one committed grant (A10) is still open.
+/// </summary>
+internal interface IProtectedExecutor
+{
+    Task<ExecutionReceipt> ExecuteAsync(Grant grant, CancellationToken cancellationToken);
+}
+
+public interface IAuditSink
+{
+    Task AppendAsync(AuditEvent auditEvent, CancellationToken cancellationToken);
+}
