@@ -30,7 +30,8 @@ public sealed class InMemoryAuditSink : IAuditSink
 }
 
 /// <summary>
-/// Grants are redeemed exactly once, atomically, and only by a matching redemption (F4), through the
+/// Grants are used at most their use limit (one) times, atomically, and only by a request that matches
+/// principal, audience, provider and port (F4, A4), through the
 /// states of decision 0002: Available → Reserved → Committed, plus Revoked and Expired. Committed,
 /// Revoked and Expired are terminal.
 ///
@@ -51,6 +52,9 @@ internal sealed class InMemoryGrantStore : IGrantStore
 
         public Grant Grant { get; }
         public GrantState State { get; set; } = GrantState.Available;
+
+        /// <summary>Completed uses. The grant is Committed once this reaches <see cref="Grant.UseLimit"/>.</summary>
+        public int Uses { get; set; }
 
         /// <summary>Set while Reserved. A Guid never repeats, so a stale holder cannot release a newer reservation.</summary>
         public Guid? ReservationId { get; set; }
@@ -96,15 +100,17 @@ internal sealed class InMemoryGrantStore : IGrantStore
         return grant;
     }
 
-    public async Task<Grant?> RedeemAsync(GrantId id, PrincipalId principal, string audience, string method, CancellationToken cancellationToken)
+    public async Task<GrantUseOutcome> UseAsync(GrantId id, GrantUseRequest request, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(request);
+
         // Cancellation is honoured after the reservation, below, through the one legal rollback.
         Grant? grant = null;
         string? refusal = null;
         var reservation = Guid.Empty;
 
         // Validate and reserve in one lock section: the window between checking and taking the grant is
-        // where double-redemption lives. A wrong principal, audience or method changes nothing (F4).
+        // where double-redemption lives. A request that does not match changes nothing (F4).
         lock (_grants)
         {
             if (!_grants.TryGetValue(id.Value, out var entry))
@@ -114,11 +120,21 @@ internal sealed class InMemoryGrantStore : IGrantStore
             else
             {
                 grant = entry.Grant;
-                if (grant.Principal != principal || !string.Equals(grant.Audience, audience, StringComparison.Ordinal))
+                if (grant.Principal != request.Principal || !string.Equals(grant.Audience, request.Audience, StringComparison.Ordinal))
                 {
                     refusal = "wrong principal or audience";
                 }
-                else if (!string.Equals(grant.Method, method, StringComparison.Ordinal))
+                else if (!string.Equals(grant.Provider, request.Provider, StringComparison.Ordinal))
+                {
+                    // A4: the grant releases one provider's credential, not a same-named one elsewhere.
+                    refusal = "wrong provider";
+                }
+                else if (grant.Port != request.Port)
+                {
+                    // A4: https://host:8443 is a different destination from https://host.
+                    refusal = "wrong port";
+                }
+                else if (!string.Equals(grant.Method, request.Method, StringComparison.Ordinal))
                 {
                     // A6: a grant is bound to the HTTP method the policy evaluated. Exact, ordinal equality:
                     // no case folding, no "POST implies GET". A mismatch changes nothing (F4).
@@ -129,9 +145,13 @@ internal sealed class InMemoryGrantStore : IGrantStore
                     entry.State = GrantState.Expired;
                     refusal = "expired";
                 }
+                else if (entry.Uses >= grant.UseLimit)
+                {
+                    refusal = "use limit reached";
+                }
                 else if (entry.State != GrantState.Available)
                 {
-                    refusal = entry.State == GrantState.Committed ? "already redeemed" : $"grant is {entry.State}";
+                    refusal = $"grant is {entry.State}";
                 }
                 else
                 {
@@ -147,9 +167,9 @@ internal sealed class InMemoryGrantStore : IGrantStore
             cancellationToken.ThrowIfCancellationRequested();
             // Unknown ids are recorded too: a run of them is a probe (F4).
             await _audit.AppendAsync(new AuditEvent(
-                Guid.NewGuid(), _clock.UtcNow, "grant.redeem", principal, grant?.Credential, grant?.Resource, "denied", refusal),
+                Guid.NewGuid(), _clock.UtcNow, "grant.redeem", request.Principal, grant?.Credential, grant?.Resource, "denied", refusal),
                 cancellationToken).ConfigureAwait(false);
-            return null;
+            return GrantUseOutcome.Denied;
         }
 
         // Nothing has been written yet, so a cancellation here may still release the reservation
@@ -177,7 +197,7 @@ internal sealed class InMemoryGrantStore : IGrantStore
         }
 
         // A revocation that landed while the audit was pending wins: the grant is terminal and not returned.
-        return Commit(id, reservation) ? grant : null;
+        return Commit(id, reservation) ? new GrantUseOutcome(GrantUseResult.Released, grant) : GrantUseOutcome.Denied;
     }
 
     public async Task RevokeAsync(GrantId id, CancellationToken cancellationToken)
@@ -216,14 +236,18 @@ internal sealed class InMemoryGrantStore : IGrantStore
             cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Reserved → Committed, only for the reservation that holds it.</summary>
+    /// <summary>
+    /// Counts the use for the reservation that holds it: Reserved → Committed once the use limit is
+    /// reached, otherwise back to Available for the next use.
+    /// </summary>
     private bool Commit(GrantId id, Guid reservation)
     {
         lock (_grants)
         {
             if (!_grants.TryGetValue(id.Value, out var entry)) return false;
             if (entry.State != GrantState.Reserved || entry.ReservationId != reservation) return false;
-            entry.State = GrantState.Committed;
+            entry.Uses++;
+            entry.State = entry.Uses >= entry.Grant.UseLimit ? GrantState.Committed : GrantState.Available;
             entry.ReservationId = null;
             return true;
         }

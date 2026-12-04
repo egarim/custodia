@@ -171,14 +171,14 @@ public sealed class BoundaryTests
         var (grants, grant) = await ContractTests.AliceGrant(sink);
 
         // The first redemption fails closed: the caller gets the error, not the grant.
-        await Assert.ThrowsAsync<InvalidOperationException>(() => grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
         Assert.Equal(1, sink.RedeemOk);
         Assert.Equal(GrantState.Committed, grants.StateOf(grant.Id));
 
         // The review's attack: the second redemption used to succeed. It is refused, and the log still
         // holds exactly one "redeemed".
         sink.ThrowAfterRedeemWrite = false;
-        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
         Assert.Equal(1, sink.RedeemOk);
         Assert.Equal(GrantState.Committed, grants.StateOf(grant.Id));
     }
@@ -190,7 +190,7 @@ public sealed class BoundaryTests
         var (grants, grant) = await ContractTests.AliceGrant(sink);
 
         var results = await Task.WhenAll(Enumerable.Range(0, 64)
-            .Select(_ => Task.Run(() => grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None))));
+            .Select(_ => Task.Run(() => grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None))));
 
         Assert.Equal(1, results.Count(result => result is not null));
         Assert.Equal(1, sink.RedeemOk);
@@ -206,7 +206,7 @@ public sealed class BoundaryTests
         var attempts = Enumerable.Range(0, 64)
             .Select(_ => Task.Run(async () =>
             {
-                try { return await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None); }
+                try { return await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None); }
                 catch (InvalidOperationException) { return null; }
             }));
         var results = await Task.WhenAll(attempts);
@@ -216,7 +216,7 @@ public sealed class BoundaryTests
         Assert.All(results, Assert.Null);
         Assert.Equal(1, sink.RedeemOk);
         sink.ThrowAfterRedeemWrite = false;
-        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
         Assert.Equal(1, sink.RedeemOk);
     }
 
@@ -229,12 +229,12 @@ public sealed class BoundaryTests
         cancelled.Cancel();
 
         // Reserved, then released before anything was written: Reserved → Available.
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => grants.RedeemAsync(grant.Id, Alice, "aud", "GET", cancelled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => grants.RedeemAsync(grant.Id, Alice, "aud", cancelled.Token));
         Assert.Equal(GrantState.Available, grants.StateOf(grant.Id));
         Assert.Equal(0, sink.RedeemOk);
 
-        Assert.NotNull(await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
-        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        Assert.NotNull(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
     }
 
     /// <summary>Holds a successful redemption's audit write until released.</summary>
@@ -259,7 +259,7 @@ public sealed class BoundaryTests
         var sink = new GatedSink();
         var (grants, grant) = await ContractTests.AliceGrant(sink);
 
-        var redemption = grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None);
+        var redemption = grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None);
         await sink.Entered.Task;
         Assert.Equal(GrantState.Reserved, grants.StateOf(grant.Id));
 
@@ -274,7 +274,7 @@ public sealed class BoundaryTests
     public async Task A2_revoking_a_committed_grant_does_not_move_it()
     {
         var (grants, grant) = await ContractTests.AliceGrant(new InMemoryAuditSink());
-        Assert.NotNull(await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        Assert.NotNull(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
 
         await grants.RevokeAsync(grant.Id, CancellationToken.None);
 

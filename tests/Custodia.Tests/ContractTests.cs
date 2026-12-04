@@ -130,10 +130,10 @@ public sealed class ContractTests
         var grant = await IssueAllowed(policy, grants, Alice, reference, "audience-a", "nonce-1", TimeSpan.FromMinutes(5));
 
         // F4: a wrong-audience attempt is refused and does not consume the grant.
-        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "audience-b", "GET", CancellationToken.None));
-        Assert.NotNull(await grants.RedeemAsync(grant.Id, Alice, "audience-a", "GET", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "audience-b", CancellationToken.None));
+        Assert.NotNull(await grants.RedeemAsync(grant.Id, Alice, "audience-a", CancellationToken.None));
         // And it is single-use.
-        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "audience-a", "GET", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "audience-a", CancellationToken.None));
         Assert.NotEmpty(audit.Events);
     }
 
@@ -146,7 +146,7 @@ public sealed class ContractTests
 
         clock.Advance(TimeSpan.FromMinutes(2));
 
-        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
     }
 
     [Fact]
@@ -158,7 +158,7 @@ public sealed class ContractTests
 
         await grants.RevokeAsync(grant.Id, CancellationToken.None);
 
-        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
     }
 
     [Fact]
@@ -169,7 +169,7 @@ public sealed class ContractTests
         var (grants, grant) = await AliceGrant(new YieldingAuditSink());
 
         var attempts = Enumerable.Range(0, 64)
-            .Select(_ => Task.Run(() => grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None)))
+            .Select(_ => Task.Run(() => grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None)))
             .ToArray();
         var results = await Task.WhenAll(attempts);
 
@@ -221,7 +221,7 @@ public sealed class ContractTests
         var secret = FakeCredentialProvider.CanaryPrefix + Guid.NewGuid().ToString("N");
         var reference = await vault.EnrollAsync(Alice, "Alice API key", secret, CancellationToken.None);
         var grant = await IssueAllowed(policy, grants, Alice, reference, "aud", "nonce", TimeSpan.FromMinutes(5));
-        await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None);
+        await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None);
 
         var receipt = new ExecutionReceipt(grant.Id, Alice, Scope(), Operation.Read, 200, clock.UtcNow, Redacted: true);
 
@@ -256,10 +256,10 @@ public sealed class ContractTests
         var (grants, grant) = await AliceGrant(sink);
 
         sink.Failing = true;
-        await Assert.ThrowsAsync<InvalidOperationException>(() => grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
 
         sink.Failing = false;
-        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", "GET", CancellationToken.None));
+        Assert.Null(await grants.RedeemAsync(grant.Id, Alice, "aud", CancellationToken.None));
         Assert.Equal(GrantState.Committed, grants.StateOf(grant.Id));
     }
 
