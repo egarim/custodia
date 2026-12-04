@@ -68,7 +68,7 @@ dotnet build -warnaserror
 dotnet test
 ```
 
-CI runs the same on Ubuntu, Windows and macOS with a pinned SDK.
+The same two commands run on the factory's own computers (Linux, macOS, Windows) before every merge; there is no GitHub Actions workflow.
 
 ## Security posture
 
