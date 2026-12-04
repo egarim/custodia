@@ -144,6 +144,9 @@ internal sealed class Grant
         Provider = allowed.Provider;
         Port = allowed.Port;
         UseLimit = allowed.UseLimit;
+        // A6: the HTTP method the policy evaluated, copied verbatim from the evaluated scope. A use must
+        // name exactly this method (ordinal equality), so a grant issued for GET is refused for POST.
+        Method = allowed.Resource.Method;
         IssuedAt = issuedAt;
         ExpiresAt = expiresAt;
         Audience = audience;
@@ -165,6 +168,9 @@ internal sealed class Grant
     /// <summary>How many times the grant may be used (A4). Always 1 today (REQ-3).</summary>
     public int UseLimit { get; }
 
+    /// <summary>The HTTP method this grant is bound to (A6), e.g. <c>"GET"</c>. Never null or blank.</summary>
+    public string Method { get; }
+
     public DateTimeOffset IssuedAt { get; }
     public DateTimeOffset ExpiresAt { get; }
     public string Audience { get; }
@@ -182,10 +188,11 @@ internal sealed class Grant
 internal enum GrantUseResult { Released, Denied }
 
 /// <summary>
-/// The request a grant is used for: who asks, for which audience, through which credential provider and
-/// to which effective port. Every field must equal what the grant bound; there is no wildcard (A4, A5).
+/// The request a grant is used for: who asks, for which audience, through which credential provider, to
+/// which effective port and with which HTTP method. Every field must equal what the grant bound; there is
+/// no wildcard (A4, A5) and the method is compared exactly, without case folding (A6).
 /// </summary>
-internal sealed record GrantUseRequest(PrincipalId Principal, string Audience, string Provider, int Port);
+internal sealed record GrantUseRequest(PrincipalId Principal, string Audience, string Provider, int Port, string Method);
 
 /// <summary>The result of a use, and the grant only when it was released.</summary>
 internal readonly record struct GrantUseOutcome(GrantUseResult Result, Grant? Grant)
@@ -297,8 +304,8 @@ internal interface IGrantStore
 
     /// <summary>
     /// Uses a grant, at most <see cref="Grant.UseLimit"/> times. Returns <see cref="GrantUseResult.Denied"/>
-    /// and no grant when it is unknown, expired, revoked, used up, or when the principal, audience, provider
-    /// or port do not match -- and only a matching use consumes it (F4, A4). Throws if the audit write
+    /// and no grant when it is unknown, expired, revoked, used up, or when the principal, audience, provider,
+    /// port or HTTP method do not match -- and only a matching use consumes it (F4, A4, A6). Throws if the audit write
     /// fails or may have happened; the use then counts (A2).
     /// </summary>
     Task<GrantUseOutcome> UseAsync(GrantId id, GrantUseRequest request, CancellationToken cancellationToken);

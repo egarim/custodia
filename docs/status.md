@@ -14,10 +14,11 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | Fake vault with canary secrets; references opaque, listing scoped to the enrolling principal | **implemented** |
 | Single-use grants: states Available → Reserved → Committed (terminal) plus Revoked/Expired, audience binding, expiry, revocation (decision 0002, in memory) | **implemented** |
 | Grant binds provider, effective port and use limit (A4): the policy binds the credential provider's name, port 443 and a use limit of 1; a use through another provider, to another port, or past the limit returns `GrantUseResult.Denied`, does not release the grant and does not consume it. An unspecified provider, port or use limit cannot be minted (A5 for these three dimensions) | **implemented** (in memory) |
+| Operation bound to its HTTP method (A6): a grant stores the exact `Method` of the scope the policy evaluated, and a use that names any other method (another verb, other case, blank or null) returns `GrantUseResult.Denied`, does not release the grant and does not consume it | **implemented** (in memory; no executor or broker API uses it yet) |
 | Path matcher and per-credential path allowlist (A7): one `PathMatcher` in Core normalizes a path (dot segments and percent-encoded dot segments collapse) and matches it exactly against an allowlist; every path check in `DenyByDefaultPolicy` goes through it. The policy denies a non-canonical path outright, so a grant binds only the canonical path, and when it is built with per-credential path allowlists a credential reaches only its own listed paths and a credential with no list reaches none. A policy built without allowlists keeps only the canonical-path check | **implemented** (in memory; allowlists are configured at construction) |
 | Audit failure fails closed (A2): once the audit write may have happened the grant stays spent and the caller gets the error | **implemented** (in memory; not atomic with a durable store) |
 | Audit sink (in-memory) with a fail-closed mode | **implemented** |
-| Contract tests C01–C06, C15, F1/F2/F5/F7, R1/R2, A1/A2 boundary tests, T01–T09 grant binding tests, P01–P05 and P10–P15 path matcher tests | **implemented** — 46 tests |
+| Contract tests C01–C06, C15, F1/F2/F5/F7, R1/R2, A1/A2 boundary tests, T01–T09 grant binding tests, A6 method-binding attack tests, P01–P05 and P10–P15 path matcher tests | **implemented** — 59 tests |
 
 ## Proposed, not implemented
 
@@ -32,7 +33,6 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | SQLite metadata/audit persistence; atomic audit + state (outbox) | **not started** |
 | Public broker API that issues and redeems through the policy (A12) | **not started** |
 | Optional-dimension semantics (A5) for body digest, content type and headers (these dimensions do not exist yet) | **not started** |
-| `Operation` bound to HTTP method (A6) | **not started** |
 | At-most-once execution of a committed grant (A10) | **not started** |
 
 ## Test status
@@ -59,6 +59,7 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | T07 | an unspecified or out-of-range provider, port or use limit cannot be minted (A5) | **PASS** |
 | T08 | a capability built without the policy has no provider and is refused by the store | **PASS** |
 | T09 | a policy that cannot name its credential provider is refused | **PASS** |
+| A6 | a grant for `GET https://api.example.test/reports` stores `Method == "GET"`; a GET grant used for POST and a POST grant used for GET (same URL, provider, port and credential) are denied, release nothing, leave the grant unspent and put no canary in the audit; only the exact method releases (no case folding, blanks, null or other methods); concurrent wrong-method uses do not consume it | **PASS** |
 | P01 | `Normalize("/a/./b/../c")` is `/a/c` and `Normalize("/a/%2e%2e/b")` is `/b` | **PASS** |
 | P02 | `IsAllowed` matches the allowlist exactly: `/v1/reports` in, `/v1/users` out | **PASS** |
 | P03 | traversal out of the allowlist (`/v1/reports/../users`, `/v1/%2e%2e/users`) is refused | **PASS** |

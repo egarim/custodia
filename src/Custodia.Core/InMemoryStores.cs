@@ -93,7 +93,7 @@ internal sealed class InMemoryGrantStore : IGrantStore
         // wrote and then threw, the log names a grant that never became usable -- the safe direction.
         await _audit.AppendAsync(new AuditEvent(
             Guid.NewGuid(), now, "grant.issue", grant.Principal, grant.Credential, grant.Resource, "ok",
-            $"grant={grant.Id.Value} audience={audience}"),
+            $"grant={grant.Id.Value} audience={audience} method={grant.Method}"),
             cancellationToken).ConfigureAwait(false);
 
         lock (_grants) _grants[grant.Id.Value] = new Entry(grant);
@@ -133,6 +133,12 @@ internal sealed class InMemoryGrantStore : IGrantStore
                 {
                     // A4: https://host:8443 is a different destination from https://host.
                     refusal = "wrong port";
+                }
+                else if (!string.Equals(grant.Method, request.Method, StringComparison.Ordinal))
+                {
+                    // A6: a grant is bound to the HTTP method the policy evaluated. Exact, ordinal equality:
+                    // no case folding, no "POST implies GET". A mismatch changes nothing (F4).
+                    refusal = "wrong method";
                 }
                 else if (entry.State == GrantState.Available && grant.ExpiresAt <= _clock.UtcNow)
                 {

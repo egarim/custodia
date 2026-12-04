@@ -28,7 +28,7 @@ public sealed class GrantBindingTests
     }
 
     private static Task<GrantUseOutcome> Use(InMemoryGrantStore grants, Grant grant, string provider, int port)
-        => grants.UseAsync(grant.Id, new GrantUseRequest(Alice, "aud", provider, port), CancellationToken.None);
+        => grants.UseAsync(grant.Id, new GrantUseRequest(Alice, "aud", provider, port, "GET"), CancellationToken.None);
 
     [Fact]
     public async Task T01_the_policy_binds_provider_port_and_use_limit_into_the_grant()
