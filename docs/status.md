@@ -15,7 +15,8 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | Single-use grants: states Available → Reserved → Committed (terminal) plus Revoked/Expired, audience binding, expiry, revocation (decision 0002, in memory) | **implemented** |
 | Audit failure fails closed (A2): once the audit write may have happened the grant stays spent and the caller gets the error | **implemented** (in memory; not atomic with a durable store) |
 | Audit sink (in-memory) with a fail-closed mode | **implemented** |
-| Contract tests C01–C06, C15, F1/F2/F5/F7, R1/R2, A1/A2 boundary tests | **implemented** — 26 tests |
+| Operation bound to its HTTP method (A6): a grant records the `Method` the policy evaluated, and redemption refuses any other method by exact (ordinal) equality; a refused method leaves the grant unspent | **implemented** (in the in-memory grant store; no executor or broker API uses it yet) |
+| Contract tests C01–C06, C15, F1/F2/F5/F7, R1/R2, A1/A2 boundary tests, A6 method-binding attack tests | **implemented** — 39 tests |
 
 ## Proposed, not implemented
 
@@ -30,7 +31,6 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | SQLite metadata/audit persistence; atomic audit + state (outbox) | **not started** |
 | Public broker API that issues and redeems through the policy (A12) | **not started** |
 | Grant dimensions for provider, effective port and redemption limit (A4); optional-dimension semantics (A5) | **not started** |
-| `Operation` bound to HTTP method (A6) | **not started** |
 | Path scope matcher and path allowlist (A7) | **not started** |
 | At-most-once execution of a committed grant (A10) | **not started** |
 
@@ -49,5 +49,6 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 | R1 | an audit outage on issue leaves no grant; on redemption it fails closed and the grant stays spent (changed by A2: it used to be restored) | **PASS** |
 | A1 | a grant cannot be built or widened outside the assembly; store and executor are not public; issue takes the policy capability, not raw fields; no forgeable allow; the store refuses a null or unbound capability | **PASS** |
 | A2 | a write-then-throw sink leaves the grant committed and a second redemption is refused; concurrent redemption with a yielding sink has one winner and one record; cancellation before the audit is the only release; a revocation during the audit is not overwritten | **PASS** |
+| A6 | a grant stores its HTTP method; a GET grant is refused for POST and a POST grant for GET (same URL, port and credential), the refusal does not spend the grant or put a canary in the audit; only the exact method redeems (no case folding, blanks, null or other methods); concurrent wrong-method attempts do not consume it | **PASS** |
 | C07–C14, C16–C20 | replay, approval tampering, provider outage, redirects, echo, crash artifacts, cancellation, restart, rotation, tenant separation, terminal/browser extraction | **NOT TESTED** — the code they exercise does not exist yet |
 

@@ -120,6 +120,9 @@ internal sealed class Grant
         Credential = allowed.Credential;
         Resource = allowed.Resource;
         Operation = allowed.Operation;
+        // A6: the HTTP method the policy evaluated, copied verbatim. Redemption requires exact (ordinal)
+        // equality, so a grant issued for GET is refused for POST and the other way round.
+        Method = allowed.Resource.Method;
         IssuedAt = issuedAt;
         ExpiresAt = expiresAt;
         Audience = audience;
@@ -131,6 +134,10 @@ internal sealed class Grant
     public CredentialRef Credential { get; }
     public ResourceScope Resource { get; }
     public Operation Operation { get; }
+
+    /// <summary>The HTTP method this grant is bound to (A6), e.g. <c>"GET"</c>. Never null or blank.</summary>
+    public string Method { get; }
+
     public DateTimeOffset IssuedAt { get; }
     public DateTimeOffset ExpiresAt { get; }
     public string Audience { get; }
@@ -244,10 +251,11 @@ internal interface IGrantStore
 
     /// <summary>
     /// Redeems a grant exactly once. Returns null when it is unknown, expired, revoked, already used, or
-    /// when the principal or audience do not match -- and only a matching redemption consumes it (F4).
+    /// when the principal, audience or HTTP method do not match -- and only a matching redemption consumes
+    /// it (F4). The method must equal the grant's <see cref="Grant.Method"/> exactly (A6).
     /// Throws if the audit write fails or may have happened; the grant then stays Committed (A2).
     /// </summary>
-    Task<Grant?> RedeemAsync(GrantId id, PrincipalId principal, string audience, CancellationToken cancellationToken);
+    Task<Grant?> RedeemAsync(GrantId id, PrincipalId principal, string audience, string method, CancellationToken cancellationToken);
 
     Task RevokeAsync(GrantId id, CancellationToken cancellationToken);
 }
