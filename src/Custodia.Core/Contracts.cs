@@ -61,8 +61,13 @@ public sealed record ApprovalRequest(
 
 /// <summary>
 /// The policy's allow, as a capability: the exact principal, credential, resource and operation it
-/// evaluated. Only <see cref="PolicyDecision"/> mints one, and only on an allow (A1). The grant store
-/// takes this rather than raw fields, so "the policy was not called" does not type-check.
+/// evaluated, and the provider, effective port and use limit it bound (A4). Only <see cref="PolicyDecision"/>
+/// mints one, and only on an allow (A1). The grant store takes this rather than raw fields, so "the policy
+/// was not called" does not type-check.
+///
+/// A5: an unspecified dimension denies. The provider, port and use limit default to unbound values
+/// (blank, 0, 0) that <see cref="EnsureBound"/> refuses, so a mint that forgets one fails rather than
+/// producing a grant that is good for any provider, any port or any number of uses.
 ///
 /// Internal on purpose. In-process code is trusted: reflection or an assembly that spoofs the
 /// `InternalsVisibleTo` name can still reach it. The real boundary is a separate broker process, which
@@ -70,30 +75,43 @@ public sealed record ApprovalRequest(
 /// </summary>
 internal sealed class AllowedGrant
 {
-    private AllowedGrant(PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation)
+    /// <summary>REQ-3: a grant is good once. The policy never mints more uses than this.</summary>
+    internal const int MaxUseLimit = 1;
+
+    private AllowedGrant(
+        PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation,
+        string provider, int port, int useLimit)
     {
         Principal = principal;
         Credential = credential;
         Resource = resource;
         Operation = operation;
+        Provider = provider;
+        Port = port;
+        UseLimit = useLimit;
     }
 
     public PrincipalId Principal { get; }
     public CredentialRef Credential { get; }
     public ResourceScope Resource { get; }
     public Operation Operation { get; }
+    public string Provider { get; }
+    public int Port { get; }
+    public int UseLimit { get; }
 
     /// <summary>Called only by <see cref="PolicyDecision.Allow"/>. Refuses an unbound dimension.</summary>
-    internal static AllowedGrant Mint(PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation)
+    internal static AllowedGrant Mint(
+        PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation,
+        string provider = "", int port = 0, int useLimit = 0)
     {
-        var allowed = new AllowedGrant(principal, credential, resource, operation);
+        var allowed = new AllowedGrant(principal, credential, resource, operation, provider, port, useLimit);
         allowed.EnsureBound();
         return allowed;
     }
 
     /// <summary>
-    /// Throws if any dimension is null, default or blank. The store calls this again, because a
-    /// capability built with <c>RuntimeHelpers.GetUninitializedObject</c> never went through Mint.
+    /// Throws if any dimension is null, default, blank or out of range. The store calls this again,
+    /// because a capability built with <c>RuntimeHelpers.GetUninitializedObject</c> never went through Mint.
     /// </summary>
     internal void EnsureBound()
     {
@@ -104,6 +122,9 @@ internal sealed class AllowedGrant
             || string.IsNullOrWhiteSpace(Resource.Path) || string.IsNullOrWhiteSpace(Resource.Method))
             throw new ArgumentException("a grant requires a complete resource scope");
         if (!Enum.IsDefined(Operation)) throw new ArgumentException("a grant requires a known operation");
+        if (string.IsNullOrWhiteSpace(Provider)) throw new ArgumentException("a grant requires a provider");
+        if (Port is < 1 or > 65535) throw new ArgumentException("a grant requires an effective port");
+        if (UseLimit is < 1 or > MaxUseLimit) throw new ArgumentException($"a grant requires a use limit between 1 and {MaxUseLimit}");
     }
 }
 
@@ -120,6 +141,9 @@ internal sealed class Grant
         Credential = allowed.Credential;
         Resource = allowed.Resource;
         Operation = allowed.Operation;
+        Provider = allowed.Provider;
+        Port = allowed.Port;
+        UseLimit = allowed.UseLimit;
         IssuedAt = issuedAt;
         ExpiresAt = expiresAt;
         Audience = audience;
@@ -131,6 +155,16 @@ internal sealed class Grant
     public CredentialRef Credential { get; }
     public ResourceScope Resource { get; }
     public Operation Operation { get; }
+
+    /// <summary>The credential provider whose secret this grant may release (A4).</summary>
+    public string Provider { get; }
+
+    /// <summary>The effective destination port (A4). The policy allows HTTPS on its default port only.</summary>
+    public int Port { get; }
+
+    /// <summary>How many times the grant may be used (A4). Always 1 today (REQ-3).</summary>
+    public int UseLimit { get; }
+
     public DateTimeOffset IssuedAt { get; }
     public DateTimeOffset ExpiresAt { get; }
     public string Audience { get; }
@@ -142,6 +176,21 @@ internal sealed class Grant
         allowed.EnsureBound();
         return new Grant(new GrantId(Guid.NewGuid()), allowed, issuedAt, expiresAt, audience, nonce);
     }
+}
+
+/// <summary>What a use of a grant came to. Only <see cref="Released"/> hands the grant, and so the credential, on.</summary>
+internal enum GrantUseResult { Released, Denied }
+
+/// <summary>
+/// The request a grant is used for: who asks, for which audience, through which credential provider and
+/// to which effective port. Every field must equal what the grant bound; there is no wildcard (A4, A5).
+/// </summary>
+internal sealed record GrantUseRequest(PrincipalId Principal, string Audience, string Provider, int Port);
+
+/// <summary>The result of a use, and the grant only when it was released.</summary>
+internal readonly record struct GrantUseOutcome(GrantUseResult Result, Grant? Grant)
+{
+    internal static GrantUseOutcome Denied => new(GrantUseResult.Denied, null);
 }
 
 /// <summary>Decision 0002. Committed, Revoked and Expired are terminal; only Reserved may go back to Available.</summary>
@@ -191,8 +240,9 @@ public sealed class PolicyDecision
     internal static PolicyDecision Deny(string reason, DateTimeOffset at) => new(false, reason, at, null);
 
     internal static PolicyDecision Allow(
-        PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation, string reason, DateTimeOffset at)
-        => new(true, reason, at, AllowedGrant.Mint(principal, credential, resource, operation));
+        PrincipalId principal, CredentialRef credential, ResourceScope resource, Operation operation,
+        string provider, int port, int useLimit, string reason, DateTimeOffset at)
+        => new(true, reason, at, AllowedGrant.Mint(principal, credential, resource, operation, provider, port, useLimit));
 
     public override string ToString() => $"{(Allowed ? "allow" : "deny")}: {Reason}";
 }
@@ -209,6 +259,9 @@ public interface IClock
 /// </summary>
 public interface ICredentialProvider
 {
+    /// <summary>A stable name for this provider. A grant binds it, and a use through another provider is denied (A4).</summary>
+    string Name { get; }
+
     Task<CredentialRef> EnrollAsync(PrincipalId owner, string displayName, string secret, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<CredentialMetadata>> ListAsync(PrincipalId owner, CancellationToken cancellationToken);
@@ -243,11 +296,12 @@ internal interface IGrantStore
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Redeems a grant exactly once. Returns null when it is unknown, expired, revoked, already used, or
-    /// when the principal or audience do not match -- and only a matching redemption consumes it (F4).
-    /// Throws if the audit write fails or may have happened; the grant then stays Committed (A2).
+    /// Uses a grant, at most <see cref="Grant.UseLimit"/> times. Returns <see cref="GrantUseResult.Denied"/>
+    /// and no grant when it is unknown, expired, revoked, used up, or when the principal, audience, provider
+    /// or port do not match -- and only a matching use consumes it (F4, A4). Throws if the audit write
+    /// fails or may have happened; the use then counts (A2).
     /// </summary>
-    Task<Grant?> RedeemAsync(GrantId id, PrincipalId principal, string audience, CancellationToken cancellationToken);
+    Task<GrantUseOutcome> UseAsync(GrantId id, GrantUseRequest request, CancellationToken cancellationToken);
 
     Task RevokeAsync(GrantId id, CancellationToken cancellationToken);
 }

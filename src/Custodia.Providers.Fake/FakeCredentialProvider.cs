@@ -13,6 +13,11 @@ public sealed class FakeCredentialProvider : ICredentialProvider
 {
     public const string CanaryPrefix = "fake-secret-canary-";
 
+    /// <summary>The provider name a grant over one of these credentials binds (A4).</summary>
+    public const string ProviderName = "fake";
+
+    public string Name => ProviderName;
+
     private sealed record Entry(CredentialRef Reference, PrincipalId Owner, string DisplayName, string Secret, bool Revoked);
 
     private readonly ConcurrentDictionary<string, Entry> _entries = new(StringComparer.Ordinal);
