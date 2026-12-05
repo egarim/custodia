@@ -295,6 +295,84 @@ public sealed class ExecutorTests
     }
 
     [Fact]
+    public async Task Attack_json_and_form_escaped_echoes_of_the_secret_are_redacted()
+    {
+        // Python, Newtonsoft and PHP escape '"' as \" and may escape '/' as \/; a form encoder sends ' ' as '+'.
+        const string secret = "canary-ab\"c/d\\e f";
+        var echoes = new[]
+        {
+            "{\"t\":\"canary-ab\\\"c\\/d\\\\e f\"}",
+            "{\"t\":\"canary-ab\\\"c/d\\\\e f\"}",
+            "{\"t\":\"" + JsonEncodedText.Encode(secret) + "\"}",
+            "t=canary-ab%22c%2Fd%5Ce+f",
+        };
+        var world = await NewWorld((_, _) =>
+        {
+            var response = Ok(string.Join("\n", echoes));
+            response.Headers.TryAddWithoutValidation("X-Echo", echoes[0]);
+            return response;
+        }, secret: secret);
+
+        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+
+        Assert.True(result.IsSuccess, result.Error);
+        Assert.Equal(
+            "{\"t\":\"[REDACTED]\"}\n{\"t\":\"[REDACTED]\"}\n{\"t\":\"[REDACTED]\"}\nt=[REDACTED]",
+            result.Body);
+        Assert.Equal("{\"t\":\"[REDACTED]\"}", Assert.Single(result.Headers["X-Echo"]));
+        Assert.DoesNotContain("canary", JsonSerializer.Serialize(result), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("utf-16")]
+    [InlineData("utf-16be")]
+    [InlineData("utf-32")]
+    [InlineData("utf-7")]
+    [InlineData("iso-2022-jp")]
+    [InlineData("x-unknown")]
+    [InlineData("")]
+    public async Task Attack_a_body_in_a_charset_that_is_not_ascii_compatible_is_refused(string charset)
+    {
+        // ASCII bytes of the canary labelled UTF-16 decode to other characters, so text redaction would
+        // miss the secret and the caller could re-encode it back. Such a body is refused, not returned.
+        var world = await NewWorld((_, _) =>
+        {
+            var content = new ByteArrayContent(Encoding.ASCII.GetBytes("{\"token\":\"" + Canary + "\"}"));
+            content.Headers.TryAddWithoutValidation("Content-Type", $"application/json; charset={charset}");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        });
+
+        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+
+        AssertFailedWithoutSecret(result);
+        Assert.Contains("charset", result.Error, StringComparison.Ordinal);
+        Assert.Equal(1, world.Handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("utf-8")]
+    [InlineData("US-ASCII")]
+    [InlineData("iso-8859-1")]
+    [InlineData("ISO-8859-15")]
+    [InlineData("windows-1252")]
+    public async Task An_ascii_compatible_charset_is_returned_redacted(string charset)
+    {
+        var world = await NewWorld((_, _) =>
+        {
+            var bytes = new byte[] { 0xE9, 0xFF }.Concat(Encoding.ASCII.GetBytes(Canary)).ToArray();
+            var content = new ByteArrayContent(bytes);
+            content.Headers.TryAddWithoutValidation("Content-Type", $"text/plain; charset={charset}");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        });
+
+        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+
+        Assert.True(result.IsSuccess, result.Error);
+        Assert.EndsWith(SecretRedactor.Marker, result.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain(Canary, JsonSerializer.Serialize(result), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Attack_a_secret_that_would_inject_headers_is_never_sent()
     {
         const string secret = "canary-secret-123\r\nX-Injected: 1";

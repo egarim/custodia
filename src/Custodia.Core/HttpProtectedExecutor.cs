@@ -94,22 +94,52 @@ internal static class SecretRedactor
     public const string Marker = "[REDACTED]";
 
     /// <summary>
-    /// The secret as-is and in the encodings a server commonly echoes it in: URL-escaped, JSON-escaped,
+    /// The secret as-is and in the encodings a server commonly echoes it in: URL-escaped (with <c>%20</c>
+    /// or the form-encoded <c>+</c> for a space), JSON-escaped (the .NET encoder's <c>\u0022</c> form and
+    /// the minimal <c>\"</c>, <c>\\</c>, with and without <c>\/</c>, as Python, Newtonsoft and PHP emit),
     /// HTML-escaped and base64 of its UTF-8 bytes. Longest first, so a longer form is not half-replaced
     /// by a shorter one. A transformation not listed here (a substring, base64 of <c>user:secret</c>,
     /// a hash) is not caught; see docs/threat-model.md.
     /// </summary>
     public static string[] FormsOf(string secret)
     {
+        var escaped = Uri.EscapeDataString(secret);
         var forms = new HashSet<string>(StringComparer.Ordinal)
         {
             secret,
-            Uri.EscapeDataString(secret),
+            escaped,
+            escaped.Replace("%20", "+", StringComparison.Ordinal),
+            WebUtility.UrlEncode(secret),
             JsonEncodedText.Encode(secret).ToString(),
+            MinimalJson(secret, escapeSlash: false),
+            MinimalJson(secret, escapeSlash: true),
             WebUtility.HtmlEncode(secret),
             Convert.ToBase64String(Encoding.UTF8.GetBytes(secret)),
         };
         return forms.Where(form => form.Length > 0).OrderByDescending(form => form.Length).ToArray();
+    }
+
+    /// <summary>The usual hand-rolled JSON string escaping: short escapes where JSON has them, <c>\u00XX</c> for other controls.</summary>
+    private static string MinimalJson(string secret, bool escapeSlash)
+    {
+        var builder = new StringBuilder(secret.Length + 8);
+        foreach (var c in secret)
+        {
+            switch (c)
+            {
+                case '"': builder.Append("\\\""); break;
+                case '\\': builder.Append("\\\\"); break;
+                case '/' when escapeSlash: builder.Append("\\/"); break;
+                case '\b': builder.Append("\\b"); break;
+                case '\f': builder.Append("\\f"); break;
+                case '\n': builder.Append("\\n"); break;
+                case '\r': builder.Append("\\r"); break;
+                case '\t': builder.Append("\\t"); break;
+                case < ' ' or '\u007f': builder.Append("\\u").Append(((int)c).ToString("x4", System.Globalization.CultureInfo.InvariantCulture)); break;
+                default: builder.Append(c); break;
+            }
+        }
+        return builder.ToString();
     }
 
     public static string Redact(string text, IReadOnlyList<string> forms)
@@ -117,8 +147,8 @@ internal static class SecretRedactor
         foreach (var form in forms)
         {
             text = text.Replace(form, Marker, StringComparison.Ordinal);
-            // Escapes are case-insensitive in hex; catch "%2f" as well as "%2F".
-            if (form.Contains('%', StringComparison.Ordinal))
+            // Escapes are case-insensitive in hex; catch "%2f" as well as "%2F", "\u002f" as well as "\u002F".
+            if (form.Contains('%', StringComparison.Ordinal) || form.Contains("\\u", StringComparison.Ordinal))
                 text = text.Replace(form, Marker, StringComparison.OrdinalIgnoreCase);
         }
         return text;
@@ -259,7 +289,16 @@ internal sealed class HttpProtectedExecutor : IProtectedExecutor
             }
             if (bytes is null) return ProtectedExecutionResult.Failure("the response is too large to redact");
 
-            var body = SecretRedactor.Redact(EncodingOf(response.Content.Headers.ContentType).GetString(bytes), forms);
+            // Redaction searches decoded text for the ASCII secret, which only works if the secret's bytes
+            // decode to the same characters: a body in any other charset (UTF-16, UTF-32, a stateful one)
+            // could carry the secret unseen, so it is refused like an encoded body.
+            // A Content-Type that is present but does not parse (e.g. "charset=") names no charset we can trust.
+            var contentType = response.Content.Headers.ContentType;
+            var bodyEncoding = contentType is null && response.Content.Headers.NonValidated.Contains("Content-Type")
+                ? null
+                : EncodingOf(contentType);
+            if (bodyEncoding is null) return ProtectedExecutionResult.Failure("a response in this charset cannot be redacted");
+            var body = SecretRedactor.Redact(bodyEncoding.GetString(bytes), forms);
             var headers = RedactedHeaders(response.Headers.Concat(response.Content.Headers), forms);
             var receipt = new ExecutionReceipt(grant.Id, grant.Principal, grant.Resource, grant.Operation, status, _clock.UtcNow, Redacted: true);
             return ProtectedExecutionResult.Success(status, headers, body, receipt);
@@ -341,18 +380,33 @@ internal sealed class HttpProtectedExecutor : IProtectedExecutor
         return buffer.ToArray();
     }
 
-    private static Encoding EncodingOf(MediaTypeHeaderValue? contentType)
+    /// <summary>
+    /// How to decode the body, or null when its declared charset is not one where every ASCII byte is that
+    /// ASCII character: only UTF-8 (the default), US-ASCII, ISO-8859-x and windows-125x are. For those
+    /// the body is decoded as Latin-1, which maps every byte to one character and so keeps every ASCII
+    /// byte -- and the ASCII secret -- in place for redaction, whatever the bytes around it are.
+    /// </summary>
+    private static Encoding? EncodingOf(MediaTypeHeaderValue? contentType)
     {
-        var charset = contentType?.CharSet?.Trim('"', ' ');
+        if (contentType is null) return Encoding.UTF8;
+        var charset = contentType.CharSet?.Trim('"', '\'', ' ');
+        if (contentType.CharSet is not null && string.IsNullOrEmpty(charset)) return null;
         if (string.IsNullOrEmpty(charset)) return Encoding.UTF8;
-        try
-        {
-            return Encoding.GetEncoding(charset);
-        }
-        catch (ArgumentException)
-        {
+        if (charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase) || charset.Equals("utf8", StringComparison.OrdinalIgnoreCase))
             return Encoding.UTF8;
-        }
+        if (AsciiCompatible(charset)) return Encoding.Latin1;
+        return null;
+    }
+
+    private static bool AsciiCompatible(string charset)
+    {
+        if (charset.Equals("us-ascii", StringComparison.OrdinalIgnoreCase) || charset.Equals("ascii", StringComparison.OrdinalIgnoreCase))
+            return true;
+        static bool Numbered(string value, string prefix, int min, int max)
+            => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+               && int.TryParse(value.AsSpan(prefix.Length), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n)
+               && n >= min && n <= max && value[prefix.Length] != '0';
+        return Numbered(charset, "iso-8859-", 1, 16) || Numbered(charset, "windows-", 1250, 1258);
     }
 
     private static IReadOnlyDictionary<string, IReadOnlyList<string>> RedactedHeaders(
