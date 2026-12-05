@@ -1,7 +1,7 @@
 # Threat model
 
 - **Status:** first draft, written with PR1. It covers what exists (contracts, policy, fake vault,
-  grant store) and names what it cannot yet cover because the code does not exist. Revised for the
+  grant store, broker API, HTTP executor) and names what it cannot yet cover because the code does not exist. Revised for the
   R3 architecture review's two Critical findings, A1 and A2 (see "Still open" for the rest).
 - **Reviewer:** none. This is the builder's model; it is not independently reviewed and must not be
   read as an audit.
@@ -47,18 +47,18 @@ broker API exists (A12); a public store would be the A1 bypass again.
 | T1 | an agent reads a secret | no secret in any DTO; references opaque; `getSecret` does not exist. **There is no agent API yet**, so this is a property of the contracts, not of a running service | **partly** (C01, C15) |
 | T2 | an agent enumerates another principal's credentials | listing filtered to the owner inside the provider; the filter is a LINQ `Where`, not a storage-level partition, and its timing still reveals the vault's total size (F6) | **partly** (C02) |
 | T3 | a forged identity | principal supplied by the transport; policy denies an empty principal | **implemented** (C03) |
-| T4 | a credential used somewhere it was not granted for | `ResourceScope.Parse` canonicalises, the policy re-checks scheme/host/method/path shape and binds the credential to its owner | **partly** (C04, F1, F2) — no executor exists to enforce it yet |
+| T4 | a credential used somewhere it was not granted for | `ResourceScope.Parse` canonicalises, the policy re-checks scheme/host/method/path shape and binds the credential to its owner | **partly** (C04, F1, F2, E01, E02, E06) — `HttpProtectedExecutor` sends exactly the grant's method, origin and canonical path, adds only the credential's configured header and refuses a grant for another provider; there is no host or real transport yet |
 | T5 | replay of an approval or grant | single-use redemption, audience binding, nonce | **partly** — redemption is atomic and single-use (C06); approval replay is not implemented |
 | T6 | an expired or revoked grant keeps working | expiry and revocation checked on redemption | **implemented** (C05, C05b) |
 | T7 | double redemption under concurrency, or after a lost audit acknowledgement | validate and reserve in one lock; states Available → Reserved → Committed (terminal), plus Revoked and Expired (decision 0002). The only rollback is Reserved → Available, for the matching reservation id, before the audit is attempted (a cancellation). Once the audit call has started the grant is never released: an audit failure commits it and the caller gets the exception (A2) | **implemented in memory and mutation-tested** (C06, A2_* tests; restoring on audit failure fails 3 tests, dropping the state check fails 8). Durable atomic audit+state (outbox) is not built |
-| T8 | an agent escapes the fixed request template | the executor does not exist yet; the template is not implemented | **not implemented** — and terminal/browser adapters stay disabled until it is |
-| T9 | secrets leak through logs, errors, traces or crash dumps | canary test over audit and serialized receipts today | **partly** (C15); error paths and crash artifacts not yet exercised |
+| T8 | an agent escapes the fixed request template | the executor builds the request from the grant alone: method, `https://{host}{path}`, port 443, no query, fragment, body or caller header; the only header is the secret one it applies itself. It never follows a redirect (3xx is a failure, an auto-redirecting handler is refused at construction, a response for another request is refused), and it redacts the secret (raw, URL-, JSON-, HTML-escaped, base64) from response headers and body, refusing a body it cannot fully redact (over 1 MiB, compressed) | **implemented for HTTP** (E01–E06, fake handler only). Redaction cannot catch a transformed secret (a substring, a hash, base64 of `user:secret`). Terminal and browser adapters stay disabled |
+| T9 | secrets leak through logs, errors, traces or crash dumps | canary test over audit and serialized receipts; executor failures carry a fixed reason, never a transport message or response content | **partly** (C15, E05, E06); crash artifacts not yet exercised |
 | T10 | provider outage silently allows | the broker must fail closed when the vault is unreachable | **not implemented** (C10) |
 | T11 | audit unavailable, so nothing is recorded | issue audits before the grant exists (no record, no grant); redemption fails closed and leaves the grant spent; revocation takes effect before its audit and is never undone. A write-then-throw on issue leaves a record of a grant that never became usable -- the safe direction. The broker does not exist yet to call this on every path | **partly** (R1, A2_*) |
 | T12 | tampering with an approval request | approval is bound to principal, resource, operation, expiry and nonce | **interface only** |
 | T13 | cross-tenant access | single-process, single-owner store today | **not implemented** (C19) |
 | T14 | a consumer mints or widens a grant without the policy | `Grant` internal, private constructor, no `with`/setters; store internal and issues only from the policy's `AllowedGrant`; no public allow factory; the store re-checks the capability so a null or uninitialised one is refused | **implemented for the public API** (A1_* tests); in-process code is trusted, see above |
-| T15 | one committed grant executed twice (A10) | none yet: the executor is internal and unimplemented; exactly-once redemption is not at-most-once execution | **not implemented** |
+| T15 | one committed grant executed twice (A10) | none yet: the HTTP executor is internal and does not track grants, so a second call with the same released grant sends a second request; the broker hands it each grant once, but exactly-once redemption is not at-most-once execution | **not implemented** |
 
 ## Still open from the R3 architecture review
 
@@ -71,7 +71,7 @@ Only the two Critical findings (A1, A2) are fixed here. These remain open and ar
 | A5 | "unspecified denies" for optional dimensions (body digest, content type, headers) has no type |
 | A6 | `Operation` and HTTP method are independent: a `Read` grant can carry a `POST` |
 | A7 | no `PathScope` matcher and no path allowlist; `/admin/delete-all` on an allowlisted host is allowed |
-| A8 | redirect re-authorisation (no executor exists) |
+| A8 | addressed by refusal rather than re-authorisation: the HTTP executor never follows a redirect (E03, E06). Re-authorising a redirect through the policy is not built |
 | A9 | partly: the five states and a reservation id exist in memory; no version counter, no durable store |
 | A10 | double execution of one committed grant (T15) |
 | A11–A16 | merge gate, public broker API, decision-record wording, audit identity, status, naming |

@@ -329,9 +329,9 @@ public interface IApprovalService
 }
 
 /// <summary>
-/// Internal (A1): it takes a <see cref="Grant"/>, which is authority, so it cannot be public. No
-/// implementation exists yet; the future broker will call it once per committed grant. Double execution
-/// of one committed grant (A10) is still open.
+/// Internal (A1): it takes a <see cref="Grant"/>, which is authority, so it cannot be public.
+/// <see cref="HttpProtectedExecutor"/> implements it (A8, T4, T8); the broker calls it once per released
+/// grant. Double execution of one committed grant (A10) is still open.
 /// </summary>
 internal interface IProtectedExecutor
 {
