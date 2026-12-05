@@ -37,6 +37,8 @@ The detailed status, moved here from the README on 2026-12-04. "Implemented" mea
 
 ## Test status
 
+Last verified 2026-12-05 on `feat/cus-05-http-executor`, which contains the main line (`origin/main` at f119e65; nothing newer to merge): `dotnet build Custodia.slnx -warnaserror` succeeded with 0 warnings and 0 errors, and `dotnet test Custodia.slnx` passed 108 of 108 (0 failed, 0 skipped), including all 20 `ExecutorTests`.
+
 | id | assertion | status |
 | --- | --- | --- |
 | C01 | metadata is scoped to the enrolling principal and carries no secret | **PASS** |
