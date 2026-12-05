@@ -224,7 +224,21 @@ internal sealed class HttpProtectedExecutor : IProtectedExecutor
         if (!_secretHeaders.TryGetValue(grant.Credential, out var header))
             return ProtectedExecutionResult.Failure("no secret header is configured for this credential");
 
-        var secret = await _provider.ResolveSecretAsync(grant.Credential, grant.Principal, cancellationToken).ConfigureAwait(false);
+        string? secret;
+        try
+        {
+            secret = await _provider.ResolveSecretAsync(grant.Credential, grant.Principal, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            // A fresh exception: the vault's could carry the value or a request detail.
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (Exception)
+        {
+            // Any vault error becomes the fixed failure; its message is dropped, it could carry the secret.
+            return ProtectedExecutionResult.Failure("the credential could not be resolved");
+        }
         if (string.IsNullOrEmpty(secret)) return ProtectedExecutionResult.Failure("the credential could not be resolved");
         // A header value must be printable ASCII with no surrounding space: a CR/LF would let the secret
         // (or whatever is stored as one) inject headers, and the reason must not echo the value.

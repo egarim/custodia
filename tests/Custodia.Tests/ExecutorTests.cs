@@ -50,7 +50,7 @@ public sealed class ExecutorTests
     /// <summary>A POST grant for <c>https://api.example.test/v1/reports</c>, issued by the policy and released by the store.</summary>
     private static async Task<World> NewWorld(
         Func<HttpRequestMessage, int, HttpResponseMessage>? respond = null, string secret = Canary, bool configureHeader = true,
-        string? policyProvider = null)
+        string? policyProvider = null, Func<ICredentialProvider, ICredentialProvider>? wrapVault = null)
     {
         var clock = new FakeClock();
         var vault = new FakeCredentialProvider();
@@ -71,8 +71,27 @@ public sealed class ExecutorTests
         var headers = configureHeader
             ? new Dictionary<CredentialRef, SecretHeader> { [credential] = new SecretHeader(SecretHeaderName) }
             : new Dictionary<CredentialRef, SecretHeader>();
-        var executor = new HttpProtectedExecutor(handler, vault, headers, clock);
+        var executor = new HttpProtectedExecutor(handler, wrapVault is null ? vault : wrapVault(vault), headers, clock);
         return new World(executor, handler, outcome.Grant!, secret);
+    }
+
+    /// <summary>A vault whose resolve fails with an error that echoes the secret it holds.</summary>
+    private sealed class LeakyFailingVault(ICredentialProvider inner, Func<Exception>? fail = null) : ICredentialProvider
+    {
+        public string Name => inner.Name;
+        public Task<CredentialRef> EnrollAsync(PrincipalId owner, string displayName, string secret, CancellationToken cancellationToken) =>
+            inner.EnrollAsync(owner, displayName, secret, cancellationToken);
+        public Task<IReadOnlyList<CredentialMetadata>> ListAsync(PrincipalId owner, CancellationToken cancellationToken) =>
+            inner.ListAsync(owner, cancellationToken);
+        public async Task<string?> ResolveSecretAsync(CredentialRef reference, PrincipalId principal, CancellationToken cancellationToken)
+        {
+            var secret = await inner.ResolveSecretAsync(reference, principal, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            throw fail?.Invoke() ?? new InvalidOperationException($"vault unavailable while reading {reference.Value}: {secret}");
+        }
+        public Task RevokeAsync(CredentialRef reference, PrincipalId principal, CancellationToken cancellationToken) =>
+            inner.RevokeAsync(reference, principal, cancellationToken);
+        public PrincipalId? OwnerOf(CredentialRef reference) => inner.OwnerOf(reference);
     }
 
     private static void AssertNoSecret(object? value, string secret = Canary)
@@ -417,6 +436,36 @@ public sealed class ExecutorTests
 
         AssertFailedWithoutSecret(result);
         Assert.Equal(1, world.Handler.Calls);
+    }
+
+    [Fact]
+    public async Task Attack_a_vault_error_carrying_the_secret_does_not_leak_it()
+    {
+        var world = await NewWorld(wrapVault: vault => new LeakyFailingVault(vault));
+
+        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+
+        AssertFailedWithoutSecret(result);
+        Assert.Equal("the credential could not be resolved", result.Error);
+        Assert.DoesNotContain(Canary, JsonSerializer.Serialize(result), StringComparison.Ordinal);
+        Assert.Equal(0, world.Handler.Calls);
+    }
+
+    [Fact]
+    public async Task Attack_a_cancelled_vault_call_throws_a_fresh_cancellation_without_the_secret()
+    {
+        using var cts = new CancellationTokenSource();
+        var world = await NewWorld(wrapVault: vault => new LeakyFailingVault(vault, () =>
+        {
+            cts.Cancel();
+            return new OperationCanceledException($"cancelled holding {Canary}");
+        }));
+
+        var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => world.Executor.ExecuteAsync(world.Grant, cts.Token));
+
+        Assert.DoesNotContain(Canary, thrown.ToString(), StringComparison.Ordinal);
+        Assert.Equal(cts.Token, thrown.CancellationToken);
+        Assert.Equal(0, world.Handler.Calls);
     }
 
     [Fact]
