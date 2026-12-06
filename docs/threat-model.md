@@ -1,7 +1,7 @@
 # Threat model
 
 - **Status:** first draft, written with PR1. It covers what exists (contracts, policy, fake vault,
-  grant store, broker API, HTTP executor) and names what it cannot yet cover because the code does not exist. Revised for the
+  grant store, broker API, HTTP executor, address guard) and names what it cannot yet cover because the code does not exist. Revised for the
   R3 architecture review's two Critical findings, A1 and A2 (see "Still open" for the rest).
 - **Reviewer:** none. This is the builder's model; it is not independently reviewed and must not be
   read as an audit.
@@ -59,6 +59,7 @@ broker API exists (A12); a public store would be the A1 bypass again.
 | T13 | cross-tenant access | single-process, single-owner store today | **not implemented** (C19) |
 | T14 | a consumer mints or widens a grant without the policy | `Grant` internal, private constructor, no `with`/setters; store internal and issues only from the policy's `AllowedGrant`; no public allow factory; the store re-checks the capability so a null or uninitialised one is refused | **implemented for the public API** (A1_* tests); in-process code is trusted, see above |
 | T15 | one committed grant executed twice (A10) | none yet: the HTTP executor is internal and does not track grants, so a second call with the same released grant sends a second request; the broker hands it each grant once, but exactly-once redemption is not at-most-once execution | **not implemented** |
+| T16 | a secret sent to a private address (SSRF): an allowlisted name that resolves, or is rebound, to loopback, a private network or the cloud metadata service (`169.254.169.254`), or a request host that is an IP literal (C13) | the policy denies IP-literal hosts. `AddressGuard`'s handler resolves the host **once** through an injected resolver, refuses the connection if any returned address is not public (including IPv4-mapped and IPv4-embedding IPv6 forms), and connects to the vetted IP itself, so the socket layer never resolves the name again: DNS rebinding between check and connect is closed. Redirects and proxies are off, so neither a `Location` nor a proxy picks another destination | **partly** (G01–G10, policy test) -- the guard is built and tested with an injected resolver; `HttpProtectedExecutor` is not yet given this handler (there is no host to compose them), and no production resolver is provided. A public address that is itself hostile, or an internal service reachable on a public IP, is not caught |
 
 ## Still open from the R3 architecture review
 
