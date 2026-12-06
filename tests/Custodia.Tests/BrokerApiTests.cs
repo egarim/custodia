@@ -34,11 +34,13 @@ public sealed class BrokerApiTests
 
         public int Calls => Volatile.Read(ref _calls);
         public string? LastAppliedSecret { get; private set; }
+        public string? LastIdempotencyKey { get; private set; }
         public bool Throw { get; set; }
 
-        public async Task<ExecutionReceipt> ExecuteAsync(Grant grant, CancellationToken cancellationToken)
+        public async Task<ExecutionReceipt> ExecuteAsync(Grant grant, string idempotencyKey, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _calls);
+            LastIdempotencyKey = idempotencyKey;
             await Task.Yield();
             // The secret is resolved and applied here, broker-side, and goes no further.
             LastAppliedSecret = secrets[grant.Credential];
@@ -48,13 +50,15 @@ public sealed class BrokerApiTests
     }
 
     private sealed record World(
-        PublicBrokerApi Broker, InMemoryGrantStore Store, InMemoryAuditSink Audit, FakeClock Clock, FakeExecutor Executor, string Canary);
+        PublicBrokerApi Broker, InMemoryGrantStore Store, InMemoryExecutionRecordStore Executions,
+        InMemoryAuditSink Audit, FakeClock Clock, FakeExecutor Executor, string Canary);
 
     private static World NewWorld()
     {
         var clock = new FakeClock();
         var audit = new InMemoryAuditSink();
         var store = new InMemoryGrantStore(clock, audit);
+        var executions = new InMemoryExecutionRecordStore();
         var canary = FakeCredentialProvider.CanaryPrefix + Guid.NewGuid().ToString("N");
         var executor = new FakeExecutor(new Dictionary<CredentialRef, string>
         {
@@ -67,8 +71,8 @@ public sealed class BrokerApiTests
             FakeCredentialProvider.ProviderName,
             new Dictionary<CredentialRef, IReadOnlyCollection<string>> { [ReportsKey] = ["/v1/reports"], [MalloryKey] = ["/v1/users"] });
         var agents = new Dictionary<AgentId, PrincipalId> { [BuildBot] = Alice, [OtherBot] = Alice, [MalloryAgent] = Mallory };
-        var broker = new PublicBrokerApi(policy, store, executor, audit, clock, FakeCredentialProvider.ProviderName, agents);
-        return new World(broker, store, audit, clock, executor, canary);
+        var broker = new PublicBrokerApi(policy, store, executions, executor, audit, clock, FakeCredentialProvider.ProviderName, agents);
+        return new World(broker, store, executions, audit, clock, executor, canary);
     }
 
     private static GrantRequest ReportsRequest => new(ReportsKey, "GET", ReportsUrl);

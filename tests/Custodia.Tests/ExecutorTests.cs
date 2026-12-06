@@ -18,6 +18,9 @@ public sealed class ExecutorTests
     private const string ReportsUrl = "https://api.example.test/v1/reports";
     private const string SecretHeaderName = "X-Test-Secret";
 
+    /// <summary>The execution record key the broker derives for this grant in the direct-executor tests.</summary>
+    private const string ExecutionKeyValue = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     private static readonly PrincipalId Alice = new("alice");
 
     /// <summary>What the handler saw, copied before the executor disposes the request.</summary>
@@ -118,7 +121,7 @@ public sealed class ExecutorTests
     {
         var world = await NewWorld();
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.True(result.IsSuccess, result.Error);
         var sent = Assert.Single(world.Handler.Requests);
@@ -129,8 +132,13 @@ public sealed class ExecutorTests
         Assert.Equal("", sent.Uri.Fragment);
         Assert.True(sent.Uri.IsDefaultPort);
         Assert.Null(sent.Content);
-        // The only header is the secret one: nothing the caller chose rides along.
-        Assert.Equal(new[] { SecretHeaderName }, sent.Headers.Select(h => h.Key).ToArray());
+        // The only headers are the execution record's idempotency key and the secret one: nothing the
+        // caller chose rides along.
+        Assert.Equal(
+            new[] { ExecutionKey.HeaderName, SecretHeaderName }.OrderBy(name => name, StringComparer.OrdinalIgnoreCase),
+            sent.Headers.Select(h => h.Key).OrderBy(name => name, StringComparer.OrdinalIgnoreCase));
+        var idempotency = Assert.Single(sent.Headers, h => h.Key == ExecutionKey.HeaderName);
+        Assert.Equal(new[] { ExecutionKeyValue }, idempotency.Value);
     }
 
     [Fact]
@@ -138,7 +146,7 @@ public sealed class ExecutorTests
     {
         var world = await NewWorld();
 
-        await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         var sent = Assert.Single(world.Handler.Requests);
         var secretHeaders = sent.Headers.Where(h => string.Equals(h.Key, SecretHeaderName, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -159,7 +167,7 @@ public sealed class ExecutorTests
             ? new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri("https://evil.example/steal") } }
             : Ok());
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.False(result.IsSuccess);
         Assert.Contains("redirect", result.Error);
@@ -178,7 +186,7 @@ public sealed class ExecutorTests
             return response;
         });
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.True(result.IsSuccess, result.Error);
         Assert.Equal(200, result.StatusCode);
@@ -204,7 +212,7 @@ public sealed class ExecutorTests
             return response;
         });
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.True(result.IsSuccess, result.Error);
         var json = JsonSerializer.Serialize(result);
@@ -234,7 +242,7 @@ public sealed class ExecutorTests
             Content = new StringContent(Canary),
         });
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.Contains("redirect", result.Error);
         Assert.Equal(1, world.Handler.Calls);
@@ -251,7 +259,7 @@ public sealed class ExecutorTests
             RequestMessage = new HttpRequestMessage(request.Method, "https://evil.example/steal"),
         });
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.Contains("redirect", result.Error);
         AssertFailedWithoutSecret(result);
@@ -300,7 +308,7 @@ public sealed class ExecutorTests
             return response;
         }, secret: secret);
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.True(result.IsSuccess, result.Error);
         var json = JsonSerializer.Serialize(result);
@@ -332,7 +340,7 @@ public sealed class ExecutorTests
             return response;
         }, secret: secret);
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.True(result.IsSuccess, result.Error);
         Assert.Equal(
@@ -361,7 +369,7 @@ public sealed class ExecutorTests
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         });
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         AssertFailedWithoutSecret(result);
         Assert.Contains("charset", result.Error, StringComparison.Ordinal);
@@ -384,7 +392,7 @@ public sealed class ExecutorTests
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         });
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         Assert.True(result.IsSuccess, result.Error);
         Assert.EndsWith(SecretRedactor.Marker, result.Body, StringComparison.Ordinal);
@@ -397,7 +405,7 @@ public sealed class ExecutorTests
         const string secret = "canary-secret-123\r\nX-Injected: 1";
         var world = await NewWorld(secret: secret);
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         AssertFailedWithoutSecret(result, "canary-secret-123");
         Assert.Equal(0, world.Handler.Calls);
@@ -409,7 +417,7 @@ public sealed class ExecutorTests
         var world = await NewWorld(policyProvider: "other-provider");
         Assert.Equal("other-provider", world.Grant.Provider);
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         AssertFailedWithoutSecret(result);
         Assert.Equal(0, world.Handler.Calls);
@@ -420,7 +428,7 @@ public sealed class ExecutorTests
     {
         var world = await NewWorld(configureHeader: false);
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         AssertFailedWithoutSecret(result);
         Assert.Equal(0, world.Handler.Calls);
@@ -432,7 +440,7 @@ public sealed class ExecutorTests
         var world = await NewWorld((request, _) =>
             throw new HttpRequestException($"upstream refused {request.Headers.GetValues(SecretHeaderName).Single()}"));
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         AssertFailedWithoutSecret(result);
         Assert.Equal(1, world.Handler.Calls);
@@ -443,7 +451,7 @@ public sealed class ExecutorTests
     {
         var world = await NewWorld(wrapVault: vault => new LeakyFailingVault(vault));
 
-        var result = await world.Executor.ExecuteAsync(world.Grant, CancellationToken.None);
+        var result = await world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, CancellationToken.None);
 
         AssertFailedWithoutSecret(result);
         Assert.Equal("the credential could not be resolved", result.Error);
@@ -461,7 +469,7 @@ public sealed class ExecutorTests
             return new OperationCanceledException($"cancelled holding {Canary}");
         }));
 
-        var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => world.Executor.ExecuteAsync(world.Grant, cts.Token));
+        var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => world.Executor.ExecuteAsync(world.Grant, ExecutionKeyValue, cts.Token));
 
         Assert.DoesNotContain(Canary, thrown.ToString(), StringComparison.Ordinal);
         Assert.Equal(cts.Token, thrown.CancellationToken);
@@ -473,7 +481,7 @@ public sealed class ExecutorTests
     {
         // Too large: a truncated body could end in half a secret. Compressed: the secret is not visible to redact.
         var big = await NewWorld((_, _) => Ok(new string('a', HttpProtectedExecutor.MaxResponseBytes) + Canary));
-        var bigResult = await big.Executor.ExecuteAsync(big.Grant, CancellationToken.None);
+        var bigResult = await big.Executor.ExecuteAsync(big.Grant, ExecutionKeyValue, CancellationToken.None);
         AssertFailedWithoutSecret(bigResult);
 
         var gzip = await NewWorld((_, _) =>
@@ -482,7 +490,7 @@ public sealed class ExecutorTests
             response.Content.Headers.ContentEncoding.Add("gzip");
             return response;
         });
-        var gzipResult = await gzip.Executor.ExecuteAsync(gzip.Grant, CancellationToken.None);
+        var gzipResult = await gzip.Executor.ExecuteAsync(gzip.Grant, ExecutionKeyValue, CancellationToken.None);
         AssertFailedWithoutSecret(gzipResult);
     }
 
@@ -504,6 +512,7 @@ public sealed class ExecutorTests
             var clock = new FakeClock();
             var audit = new InMemoryAuditSink();
             var store = new InMemoryGrantStore(clock, audit);
+            var executions = new InMemoryExecutionRecordStore();
             var vault = new FakeCredentialProvider();
             var credential = await vault.EnrollAsync(Alice, "reports key", Canary, CancellationToken.None);
             var policy = new DenyByDefaultPolicy(new[] { "api.example.test" }, clock, vault,
@@ -519,7 +528,7 @@ public sealed class ExecutorTests
             var executor = new HttpProtectedExecutor(handler, vault,
                 new Dictionary<CredentialRef, SecretHeader> { [credential] = new SecretHeader(SecretHeaderName) }, clock);
             var bot = new AgentId("build-bot");
-            var broker = new PublicBrokerApi(policy, store, executor, audit, clock, vault.Name,
+            var broker = new PublicBrokerApi(policy, store, executions, executor, audit, clock, vault.Name,
                 new Dictionary<AgentId, PrincipalId> { [bot] = Alice });
 
             var grant = await broker.RequestAsync(new GrantRequest(credential, "POST", ReportsUrl), bot);

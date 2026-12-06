@@ -158,15 +158,17 @@ internal static class SecretRedactor
 /// <summary>
 /// The trusted HTTP executor (A8, T4, T8). It sends exactly one request: the grant's method to
 /// <c>https://{host}{path}</c> on the default port, with no query, fragment, body or caller-chosen
-/// header -- the only header it adds is the credential's <see cref="SecretHeader"/>, whose value it
-/// resolves from the credential provider for the grant's principal and applies itself.
+/// header. It adds the caller's idempotency key (A10) and the credential's <see cref="SecretHeader"/>,
+/// whose value it resolves from the credential provider for the grant's principal and applies itself.
 ///
 /// It never follows a redirect: a 3xx response is a failure, a handler configured to follow redirects
 /// is refused at construction, and a response whose request URI is not the one sent is refused too.
 /// Everything it returns is redacted (see <see cref="ProtectedExecutionResult"/>). It writes no audit.
 ///
-/// Internal (A1): it takes a <see cref="Grant"/>. It does not track grants, so a caller that hands it the
-/// same released grant twice gets two requests; at-most-once execution (A10) is still open.
+/// It never retries: one call sends at most one request. The broker writes the grant's execution record
+/// and claims it before calling this, so the same released grant is never handed here twice (A10).
+///
+/// Internal (A1): it takes a <see cref="Grant"/>.
 /// </summary>
 internal sealed class HttpProtectedExecutor : IProtectedExecutor
 {
@@ -210,12 +212,17 @@ internal sealed class HttpProtectedExecutor : IProtectedExecutor
     }
 
     /// <summary>
-    /// Sends the grant's request and returns the redacted response, or a failure with a fixed reason. Throws
-    /// only <see cref="OperationCanceledException"/> when <paramref name="cancellationToken"/> is cancelled.
+    /// Sends the grant's request, carrying <paramref name="idempotencyKey"/>, and returns the redacted
+    /// response, or a failure with a fixed reason. Throws only <see cref="OperationCanceledException"/>
+    /// when <paramref name="cancellationToken"/> is cancelled. One call sends at most one request; it never retries.
     /// </summary>
-    public async Task<ProtectedExecutionResult> ExecuteAsync(Grant grant, CancellationToken cancellationToken)
+    public async Task<ProtectedExecutionResult> ExecuteAsync(Grant grant, string idempotencyKey, CancellationToken cancellationToken)
     {
         if (grant is null) return ProtectedExecutionResult.Failure("no grant");
+        // The key rides in a request header, so it must be a printable, non-empty value; a CR/LF would
+        // inject a header. The broker derives it as a hex digest, which always passes.
+        if (string.IsNullOrWhiteSpace(idempotencyKey) || !idempotencyKey.All(c => c is >= ' ' and <= '~'))
+            return ProtectedExecutionResult.Failure("no usable idempotency key");
 
         var target = TargetOf(grant);
         if (target is null) return ProtectedExecutionResult.Failure("the grant does not name an exact https request");
@@ -248,6 +255,9 @@ internal sealed class HttpProtectedExecutor : IProtectedExecutor
         var forms = SecretRedactor.FormsOf(secret);
 
         using var request = new HttpRequestMessage(new HttpMethod(grant.Method), target);
+        // The execution record's key, so the resource can recognise a repeated call from this grant (A10).
+        if (!request.Headers.TryAddWithoutValidation(ExecutionKey.HeaderName, idempotencyKey))
+            return ProtectedExecutionResult.Failure("the idempotency key cannot be applied");
         if (!request.Headers.TryAddWithoutValidation(header.Name, header.Prefix + secret))
             return ProtectedExecutionResult.Failure("the credential cannot be applied as a header");
 
@@ -321,11 +331,11 @@ internal sealed class HttpProtectedExecutor : IProtectedExecutor
 
     /// <summary>
     /// What the broker calls. It gets the receipt only; a failure becomes an exception with the fixed
-    /// reason, which the broker reports as "execution failed" with the grant left spent.
+    /// reason, which the broker records as Indeterminate -- never retried -- with the grant left spent.
     /// </summary>
-    async Task<ExecutionReceipt> IProtectedExecutor.ExecuteAsync(Grant grant, CancellationToken cancellationToken)
+    async Task<ExecutionReceipt> IProtectedExecutor.ExecuteAsync(Grant grant, string idempotencyKey, CancellationToken cancellationToken)
     {
-        var result = await ExecuteAsync(grant, cancellationToken).ConfigureAwait(false);
+        var result = await ExecuteAsync(grant, idempotencyKey, cancellationToken).ConfigureAwait(false);
         if (!result.IsSuccess || result.Receipt is null) throw new InvalidOperationException(result.Error);
         return result.Receipt;
     }
