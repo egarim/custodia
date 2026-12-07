@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace Custodia.Core;
 
 // The vocabulary from custodia#2. Everything here is a value: no secret ever appears in one of these
@@ -203,6 +206,70 @@ internal readonly record struct GrantUseOutcome(GrantUseResult Result, Grant? Gr
 /// <summary>Decision 0002. Committed, Revoked and Expired are terminal; only Reserved may go back to Available.</summary>
 internal enum GrantState { Available, Reserved, Committed, Revoked, Expired }
 
+/// <summary>
+/// The states of one grant's execution record (A10). <see cref="Executing"/> is written before the
+/// executor runs; <see cref="Executed"/> means the call completed and a response came back;
+/// <see cref="Indeterminate"/> means it may or may not have reached the resource (a timeout, a
+/// cancellation or a transport failure). Executed and Indeterminate are terminal and there is no retry.
+/// </summary>
+internal enum ExecutionState { Executing, Executed, Indeterminate }
+
+/// <summary>
+/// One grant's execution record. It is written -- Executing -- before the executor runs, moves once to
+/// Executed or Indeterminate, and never moves again: a grant that has a record, in any state, is never
+/// executed a second time (A10). It carries no secret: <see cref="Key"/> is a digest of the grant and the
+/// canonical request, never a credential value (REQ-1).
+/// </summary>
+internal sealed record ExecutionRecord(GrantId Grant, string Key, ExecutionState State, DateTimeOffset At)
+{
+    public override string ToString() => $"execution {Grant.Value}: {State} key={Key} at {At:O}";
+}
+
+/// <summary>
+/// The idempotency key of one execution: a digest of the grant and the canonical request. It is stable
+/// for the same grant and request and differs when the method, scheme, host or path differs (A10). It is
+/// a digest, so it carries no credential value, and it is what the executor sends as the
+/// <see cref="HeaderName"/> header so the resource can recognise a repeated call.
+/// </summary>
+internal static class ExecutionKey
+{
+    /// <summary>The request header carrying the key. It is a routing-neutral request header, not a secret.</summary>
+    public const string HeaderName = "Idempotency-Key";
+
+    public static string For(GrantId grant, ResourceScope request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var material = string.Join('\n',
+            grant.Value.ToString("N"), request.Scheme, request.Host, request.Method, request.Path);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material))).ToLowerInvariant();
+    }
+}
+
+/// <summary>
+/// Internal (A1): the per-grant execution records (A10). <see cref="TryBeginAsync"/> claims a grant
+/// atomically -- one winner, and a grant that already has a record is never begun again -- and
+/// <see cref="CompleteAsync"/> moves Executing to Executed or Indeterminate. An implementation must fail
+/// closed: if the record cannot be written, it throws and no request is sent (REQ-5).
+/// </summary>
+internal interface IExecutionRecordStore
+{
+    /// <summary>
+    /// Inserts an Executing record for <paramref name="grant"/> and returns it, or returns null when the
+    /// grant already has a record. Throws when the record cannot be written; the caller must then send nothing.
+    /// </summary>
+    Task<ExecutionRecord?> TryBeginAsync(
+        GrantId grant, string idempotencyKey, DateTimeOffset at, CancellationToken cancellationToken);
+
+    Task<ExecutionRecord?> FindAsync(GrantId grant);
+
+    /// <summary>
+    /// Moves an Executing record to <paramref name="state"/>. A record that is missing or already terminal
+    /// is never overwritten and is returned unchanged, so an outcome can never revive a grant.
+    /// </summary>
+    Task<ExecutionRecord?> CompleteAsync(
+        GrantId grant, ExecutionState state, DateTimeOffset at, CancellationToken cancellationToken);
+}
+
 public sealed record ExecutionReceipt(
     GrantId Grant,
     PrincipalId Principal,
@@ -331,11 +398,12 @@ public interface IApprovalService
 /// <summary>
 /// Internal (A1): it takes a <see cref="Grant"/>, which is authority, so it cannot be public.
 /// <see cref="HttpProtectedExecutor"/> implements it (A8, T4, T8); the broker calls it once per released
-/// grant. Double execution of one committed grant (A10) is still open.
+/// grant, with the idempotency key of the grant's execution record, and never calls it again for the
+/// same grant (A10). The executor does not retry.
 /// </summary>
 internal interface IProtectedExecutor
 {
-    Task<ExecutionReceipt> ExecuteAsync(Grant grant, CancellationToken cancellationToken);
+    Task<ExecutionReceipt> ExecuteAsync(Grant grant, string idempotencyKey, CancellationToken cancellationToken);
 }
 
 public interface IAuditSink

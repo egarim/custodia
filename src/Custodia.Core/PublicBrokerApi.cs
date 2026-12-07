@@ -84,9 +84,12 @@ public sealed class ExecutionResult
 /// <item><see cref="RequestAsync"/> evaluates the policy for the agent's principal; only an allow is issued,
 /// for a fixed five-minute lifetime, a use limit of one and an audience that names the agent. It returns
 /// a <see cref="BrokerGrant"/> handle, never a secret, or null on any deny.</item>
-/// <item><see cref="ExecuteAsync"/> uses the grant through the store, which checks agent (audience),
-/// principal, provider, port, method, expiry and the single use; the broker checks the URL first, so a
-/// request for another resource consumes nothing. Only a released grant reaches the trusted executor.</item>
+/// <item><see cref="ExecuteAsync"/> first claims a per-grant execution record (Executing) and then uses
+/// the grant through the store, which checks agent (audience), principal, provider, port, method, expiry
+/// and the single use; the broker checks the URL first, so a request for another resource consumes
+/// nothing. Only a released grant reaches the trusted executor, and only once: a grant that already has
+/// an execution record is refused without invoking the executor (A10). A completed call records Executed;
+/// a timeout, cancellation or failure records Indeterminate and is never retried.</item>
 /// </list>
 ///
 /// No member accepts or returns a secret, a store, a policy decision or an internal grant (REQ-1, A1).
@@ -101,6 +104,7 @@ public sealed class PublicBrokerApi
 
     private readonly DenyByDefaultPolicy _policy;
     private readonly IGrantStore _grants;
+    private readonly IExecutionRecordStore _executions;
     private readonly IProtectedExecutor _executor;
     private readonly IAuditSink _audit;
     private readonly IClock _clock;
@@ -113,11 +117,12 @@ public sealed class PublicBrokerApi
     /// <param name="agents">Which principal each agent acts for. Copied: the caller cannot add an agent later.</param>
     /// <param name="provider">The name of the credential provider the policy was built with; a use names it (A4).</param>
     internal PublicBrokerApi(
-        DenyByDefaultPolicy policy, IGrantStore grants, IProtectedExecutor executor, IAuditSink audit, IClock clock,
-        string provider, IReadOnlyDictionary<AgentId, PrincipalId> agents)
+        DenyByDefaultPolicy policy, IGrantStore grants, IExecutionRecordStore executions, IProtectedExecutor executor,
+        IAuditSink audit, IClock clock, string provider, IReadOnlyDictionary<AgentId, PrincipalId> agents)
     {
         ArgumentNullException.ThrowIfNull(policy);
         ArgumentNullException.ThrowIfNull(grants);
+        ArgumentNullException.ThrowIfNull(executions);
         ArgumentNullException.ThrowIfNull(executor);
         ArgumentNullException.ThrowIfNull(audit);
         ArgumentNullException.ThrowIfNull(clock);
@@ -134,6 +139,7 @@ public sealed class PublicBrokerApi
 
         _policy = policy;
         _grants = grants;
+        _executions = executions;
         _executor = executor;
         _audit = audit;
         _clock = clock;
@@ -169,8 +175,10 @@ public sealed class PublicBrokerApi
 
     /// <summary>
     /// Executes <paramref name="request"/> with <paramref name="grant"/>. Succeeds only for the agent, method
-    /// and URL the grant was issued for, before it expires, and once. Any mismatch fails without consuming
-    /// the grant; a failure never carries a secret or a receipt.
+    /// and URL the grant was issued for, before it expires, and once. A per-grant execution record is
+    /// written before the executor runs and a grant that already has one is refused without invoking the
+    /// executor (A10). Any mismatch fails without consuming the grant; a failure never carries a secret or
+    /// a receipt.
     /// </summary>
     public async Task<ExecutionResult> ExecuteAsync(BrokerGrant grant, ExecuteRequest request, CancellationToken cancellationToken = default)
     {
@@ -202,28 +210,107 @@ public sealed class PublicBrokerApi
             return ExecutionResult.Failure("the grant is not usable for this request");
         }
 
+        // A method the grant was not issued for can never use it, so it is refused here too -- before the
+        // execution record is claimed -- and consumes neither the grant nor its one execution (F4, A6).
+        if (!string.Equals(request.Method, issued.Method, StringComparison.Ordinal))
+        {
+            await Audit("broker.execute", principal, issued.Credential, issued.Resource, "denied",
+                $"agent={request.Agent.Value} wrong method", cancellationToken).ConfigureAwait(false);
+            return ExecutionResult.Failure("the grant is not usable for this request");
+        }
+
+        // The grant's audience names the agent it was issued to. Another agent -- even one acting for the
+        // same principal -- can never use it, so it is refused before the execution record is claimed
+        // and consumes neither the grant nor its one execution (F4).
+        if (!string.Equals(AudienceFor(request.Agent), issued.Audience, StringComparison.Ordinal))
+        {
+            await Audit("broker.execute", principal, issued.Credential, issued.Resource, "denied",
+                $"agent={request.Agent.Value} wrong agent", cancellationToken).ConfigureAwait(false);
+            return ExecutionResult.Failure("the grant is not usable for this request");
+        }
+
+        // A10: claim the grant's one execution *before* spending the grant or sending anything. The record
+        // is written Executing, so an executor (or a test double) invoked below sees it. If the record
+        // cannot be written, nothing is sent and the grant is not spent: fail closed (REQ-5).
+        var executionKey = ExecutionKey.For(issued.Id, scope);
+        ExecutionRecord? claimed;
+        try
+        {
+            claimed = await _executions.TryBeginAsync(issued.Id, executionKey, _clock.UtcNow, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Nothing was written; the caller's cancellation stands.
+            throw;
+        }
+        catch (Exception)
+        {
+            await Audit("broker.execute", principal, issued.Credential, issued.Resource, "failed",
+                $"agent={request.Agent.Value} execution record unavailable", CancellationToken.None).ConfigureAwait(false);
+            return ExecutionResult.Failure("the execution could not be recorded");
+        }
+
+        if (claimed is null)
+        {
+            // The grant already has an execution record (Executing, Executed or Indeterminate). Never retry,
+            // and never invoke the executor again: the handler sees at most one call per grant (A10).
+            await Audit("broker.execute", principal, issued.Credential, issued.Resource, "denied",
+                $"agent={request.Agent.Value} the grant already has an execution record", cancellationToken).ConfigureAwait(false);
+            return ExecutionResult.Failure("the grant has already been executed");
+        }
+
         // The store checks principal, audience (= this agent), provider, port, method exactly, expiry and
         // the single use, atomically; only a matching use is consumed.
         var use = new GrantUseRequest(principal, AudienceFor(request.Agent), _provider, DenyByDefaultPolicy.HttpsPort, request.Method);
         var outcome = await _grants.UseAsync(issued.Id, use, cancellationToken).ConfigureAwait(false);
         if (outcome.Result != GrantUseResult.Released || outcome.Grant is null)
+        {
+            // The claim never reached an executor. It cannot become Executed; record it as indeterminate so
+            // it is never mistaken for an execution that succeeded.
+            await CompleteExecution(issued.Id, ExecutionState.Indeterminate).ConfigureAwait(false);
             return ExecutionResult.Failure("the grant is not usable for this request");
+        }
 
         ExecutionReceipt receipt;
         try
         {
-            receipt = await _executor.ExecuteAsync(outcome.Grant, cancellationToken).ConfigureAwait(false);
+            // The executor sends the record's key, so the resource can recognise a repeat, and sends at
+            // most one request; it never retries.
+            receipt = await _executor.ExecuteAsync(outcome.Grant, executionKey, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception)
         {
-            // The grant stays spent (at most once). The exception is not passed on: its message could
-            // carry whatever the executor saw, including the secret it applied (REQ-1).
-            await Audit("broker.execute", principal, issued.Credential, issued.Resource, "failed",
-                $"agent={request.Agent.Value} executor error", CancellationToken.None).ConfigureAwait(false);
-            return ExecutionResult.Failure("execution failed");
+            // Timeout, cancellation or transport failure: the request may have reached the resource, so the
+            // outcome is Indeterminate and the grant is never retried. The exception is not passed on: its
+            // message could carry whatever the executor saw, including the secret it applied (REQ-1).
+            await CompleteExecution(issued.Id, ExecutionState.Indeterminate).ConfigureAwait(false);
+            await Audit("broker.execute", principal, issued.Credential, issued.Resource, "indeterminate",
+                $"agent={request.Agent.Value} executor indeterminate", CancellationToken.None).ConfigureAwait(false);
+            return ExecutionResult.Failure("execution failed and may have happened");
         }
 
+        // A response came back: the one execution is complete and can never run again.
+        await CompleteExecution(issued.Id, ExecutionState.Executed).ConfigureAwait(false);
         return ExecutionResult.Success(receipt);
+    }
+
+    /// <summary>
+    /// Records the execution outcome. Best effort on purpose: if the store cannot write it, the record
+    /// stays Executing -- which still refuses a retry, the direction that matters -- and the result the
+    /// caller already earned is not turned into a failure. Uses no cancellation token, so a cancelled
+    /// call can still record that it is Indeterminate.
+    /// </summary>
+    private async Task CompleteExecution(GrantId grant, ExecutionState state)
+    {
+        try
+        {
+            await _executions.CompleteAsync(grant, state, _clock.UtcNow, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The record remains Executing: still at most once, still no retry.
+        }
     }
 
     private async Task<string?> RefuseRequest(GrantRequest? request, AgentId agent, CancellationToken cancellationToken)

@@ -30,6 +30,76 @@ public sealed class InMemoryAuditSink : IAuditSink
 }
 
 /// <summary>
+/// The per-grant execution records (A10), in memory. <see cref="TryBeginAsync"/> is atomic: exactly one
+/// attempt per grant gets a record and every later attempt is refused, whatever the record's state.
+/// <see cref="FailClosed"/> models an unavailable store -- beginning throws, so the broker sends nothing
+/// and spends nothing (REQ-5). It holds no secret.
+/// </summary>
+internal sealed class InMemoryExecutionRecordStore : IExecutionRecordStore
+{
+    private readonly Dictionary<Guid, ExecutionRecord> _records = new();
+
+    /// <summary>When set, beginning an execution throws: an attempt must fail closed, sending nothing.</summary>
+    public bool FailClosed { get; set; }
+
+    public Task<ExecutionRecord?> TryBeginAsync(
+        GrantId grant, string idempotencyKey, DateTimeOffset at, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (FailClosed) throw new InvalidOperationException("execution record store unavailable");
+        if (string.IsNullOrWhiteSpace(idempotencyKey))
+            throw new ArgumentException("an execution record needs an idempotency key", nameof(idempotencyKey));
+
+        lock (_records)
+        {
+            // Any existing record -- Executing, Executed or Indeterminate -- refuses a second beginning.
+            if (_records.ContainsKey(grant.Value)) return Task.FromResult<ExecutionRecord?>(null);
+            var record = new ExecutionRecord(grant, idempotencyKey, ExecutionState.Executing, at);
+            _records[grant.Value] = record;
+            return Task.FromResult<ExecutionRecord?>(record);
+        }
+    }
+
+    public Task<ExecutionRecord?> FindAsync(GrantId grant)
+    {
+        lock (_records) return Task.FromResult(_records.TryGetValue(grant.Value, out var record) ? record : null);
+    }
+
+    public Task<ExecutionRecord?> CompleteAsync(
+        GrantId grant, ExecutionState state, DateTimeOffset at, CancellationToken cancellationToken)
+    {
+        if (state == ExecutionState.Executing)
+            throw new ArgumentException("a completed record is Executed or Indeterminate", nameof(state));
+        cancellationToken.ThrowIfCancellationRequested();
+
+        lock (_records)
+        {
+            if (!_records.TryGetValue(grant.Value, out var record)) return Task.FromResult<ExecutionRecord?>(null);
+            // Only Executing moves; a terminal record is returned unchanged and never revived.
+            if (record.State != ExecutionState.Executing) return Task.FromResult<ExecutionRecord?>(record);
+            var completed = record with { State = state, At = at };
+            _records[grant.Value] = completed;
+            return Task.FromResult<ExecutionRecord?>(completed);
+        }
+    }
+
+    public int Count
+    {
+        get { lock (_records) return _records.Count; }
+    }
+
+    public ExecutionRecord? RecordOf(GrantId grant)
+    {
+        lock (_records) return _records.TryGetValue(grant.Value, out var record) ? record : null;
+    }
+
+    public ExecutionState? StateOf(GrantId grant)
+    {
+        lock (_records) return _records.TryGetValue(grant.Value, out var record) ? record.State : null;
+    }
+}
+
+/// <summary>
 /// Grants are used at most their use limit (one) times, atomically, and only by a request that matches
 /// principal, audience, provider and port (F4, A4), through the
 /// states of decision 0002: Available → Reserved → Committed, plus Revoked and Expired. Committed,
