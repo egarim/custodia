@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Custodia.Audit.Sqlite\Custodia.Audit.Sqlite.csproj" />
     <ProjectReference Include="..\..\src\Custodia.Core\Custodia.Core.csproj" />
     <ProjectReference Include="..\..\src\Custodia.Providers.Fake\Custodia.Providers.Fake.csproj" />
   </ItemGroup>

@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/Custodia.Audit.Sqlite/Custodia.Audit.Sqlite.csproj" />
     <Project Path="src/Custodia.Core/Custodia.Core.csproj" />
     <Project Path="src/Custodia.Providers.Fake/Custodia.Providers.Fake.csproj" />
   </Folder>
