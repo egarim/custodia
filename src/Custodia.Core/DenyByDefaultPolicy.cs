@@ -92,6 +92,10 @@ public sealed class DenyByDefaultPolicy : IPolicyEvaluator
 
         if (!string.Equals(resource.Scheme, "https", StringComparison.OrdinalIgnoreCase))
             return PolicyDecision.Deny($"scheme '{resource.Scheme}' is not permitted", now);
+        // C13: a host is a DNS name. An IP literal (any form IPAddress accepts, bracketed or not) is denied even
+        // if allowlisted: it names an address directly, so it skips the name the allowlist is about.
+        if (IsIpLiteral(resource.Host))
+            return PolicyDecision.Deny("an IP address is not permitted as a host", now);
         if (!_allowedHosts.Contains(resource.Host.ToLowerInvariant()))
             return PolicyDecision.Deny($"host '{resource.Host}' is not allowlisted", now);
         if (!AllowedMethods.Contains(resource.Method))
@@ -128,5 +132,13 @@ public sealed class DenyByDefaultPolicy : IPolicyEvaluator
             Operation.Approve => PolicyDecision.Deny("approval is not delegated through this policy", now),
             _ => PolicyDecision.Deny($"unknown operation '{operation}'", now),
         };
+    }
+
+    private static bool IsIpLiteral(string host)
+    {
+        var trimmed = host.Trim();
+        if (trimmed.StartsWith('[') || trimmed.EndsWith(']')) return true;
+        return System.Net.IPAddress.TryParse(trimmed, out _)
+            || Uri.CheckHostName(trimmed) is UriHostNameType.IPv4 or UriHostNameType.IPv6;
     }
 }
